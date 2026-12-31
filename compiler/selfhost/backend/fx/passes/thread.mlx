@@ -1,0 +1,538 @@
+// thread: a branch whose answer is known on a way into its block is
+// passed by on that way (design 4.4, step 3).
+//
+//     if (p) ++p->refs;             b0: brif p, b1, b2
+//     if (p) --p->refs;             b1: ...; br b2      b2: brif p, b3, b4
+//
+// On the way b1 -> b2 the second question has the answer yes, on
+// b0 -> b2 the answer no: b1 goes on into b3 and b0 into b4. What is
+// known on an edge:
+//
+//   - a phi of the block is its operand for the edge, and a compare or
+//     an extension of constants folds;
+//   - the branches on the way to the edge: up the dominators, from
+//     every block with one way in, what the branch it hangs on said
+//     (the same condition; x p y about the same two values; x p k about
+//     the same x and another constant; both halves of an `and` that
+//     holds). A value has one definition, which dominates the branch
+//     that spoke of it: what was said holds until the definition is run
+//     again, and that is before the branch again.
+//
+// What a block does with that:
+//
+//   - all its ways (or its only one) have the same answer: its branch
+//     is a jump (any block, a loop's header as well);
+//   - else the ways with an answer go into a copy of the block that
+//     ends in a jump to the answer's target: phis with the operands of
+//     those ways, the block's few nodes (COPY at most) once more. Not a
+//     loop's header (that would peel it, or make a second way into the
+//     loop) and no copy that jumps back to one (a second way round); not
+//     in an irreducible function (C26).
+//
+// A value of the copied block has two definitions then; its readers
+// elsewhere read the one that reaches them, or a phi of both
+// (loops.Repair). The use lists are one round old: a block one of whose
+// values got a new reader is left for the next round (`pinned`).
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const cfg = @import("../cfg.mlx")
+const uses = @import("../uses.mlx")
+const clean = @import("./clean.mlx")
+const loops = @import("./loops.mlx")
+const simplify = @import("./simplify.mlx")
+const sccp = @import("./sccp.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+const COPY: u32 = 4
+const PHIS: u32 = 24
+const ROUNDS: u32 = 6
+const BLOCKS: u32 = 8192
+// Branches asked per edge.
+const CLIMB: u32 = 24
+
+const Thread = struct {
+    f: *ir.Func
+    // The blocks when the round began.
+    blocks: u32
+    // Per block: 1 when it had more ways in than one (or none); its
+    // idom's facts are its own, its edge says nothing.
+    joined: [*]u8
+    pinned: [*]u8
+}
+
+// "x p y", the constant on the right; `whole` is the value whose truth
+// it is (a brif's operand).
+const Relation = struct {
+    whole: u32
+    x: u32
+    p: u8
+    // NONE32: the constant k.
+    y: u32
+    k: u64
+    // False: only `whole` is known, x p y says nothing.
+    known: bool
+}
+
+fn sides(f: *ir.Func, r: *Relation, x: u32, p: u8, y: u32) -> void {
+    r.*.known = f.*.nodes[x].ty == ops.T_I64 && f.*.nodes[y].ty == ops.T_I64
+    if simplify.isConst(f, y) {
+        r.*.x = x
+        r.*.p = p
+        r.*.y = NONE32
+        r.*.k = ir.constBits(f, y)
+    } else if simplify.isConst(f, x) {
+        r.*.x = y
+        r.*.p = simplify.swapped(p)
+        r.*.y = NONE32
+        r.*.k = ir.constBits(f, x)
+    } else {
+        r.*.x = x
+        r.*.p = p
+        r.*.y = y
+        r.*.k = 0
+    }
+}
+
+// The question whether the value is not 0.
+fn relate(f: *ir.Func, r: *Relation, value: u32) -> void {
+    r.*.whole = value
+    const n = &f.*.nodes[value]
+    if n.*.op == ops.ICMP {
+        sides(f, r, ir.resolve(f, n.*.a), n.*.flags, ir.resolve(f, n.*.b))
+        if r.*.known { return }
+    }
+    r.*.x = value
+    r.*.p = ops.P_NE
+    r.*.y = NONE32
+    r.*.k = 0
+    r.*.known = n.*.ty == ops.T_I64
+}
+
+// What a branch on `cond` that went the way `truth` says of the
+// question: 1 yes, 0 no, 2 nothing.
+fn answer(f: *ir.Func, q: *const Relation, cond: u32, truth: bool, depth: u32) -> u32 {
+    if cond == q.*.whole { return if truth { 1 } else { 0 } }
+    var fact: Relation = undefined
+    relate(f, &fact, cond)
+    if q.*.known && fact.known {
+        const p = if truth { fact.p } else { simplify.inverse(fact.p) }
+        if fact.x == q.*.x {
+            if fact.y == q.*.y && fact.k == q.*.k {
+                const r = sccp.implied(p, q.*.p)
+                if r != 2 { return r }
+            } else if fact.y == NONE32 && q.*.y == NONE32 {
+                var range: sccp.Range = undefined
+                sccp.full(&range)
+                sccp.constrain(&range, p, @bitCast(i64, fact.k), @bitCast(i64, fact.k))
+                const r = sccp.decide(q.*.p, range.lo, range.hi, @bitCast(i64, q.*.k), @bitCast(i64, q.*.k))
+                if r != 2 { return r }
+            }
+        } else if fact.y != NONE32 && fact.y == q.*.x && fact.x == q.*.y {
+            const r = sccp.implied(simplify.swapped(p), q.*.p)
+            if r != 2 { return r }
+        }
+    }
+    // (Both halves of an `and` that is not 0 are not 0, both of an `or`
+    // that is 0 are 0.)
+    const n = &f.*.nodes[cond]
+    if depth != 0 && ((n.*.op == ops.AND && truth) || (n.*.op == ops.OR && !truth)) && n.*.ty == ops.T_I64 {
+        const a = ir.resolve(f, n.*.a)
+        const b = ir.resolve(f, n.*.b)
+        if !simplify.isConst(f, a) {
+            const r = answer(f, q, a, truth, depth - 1)
+            if r != 2 { return r }
+        }
+        if !simplify.isConst(f, b) { return answer(f, q, b, truth, depth - 1) }
+    }
+    return 2
+}
+
+// The question asked of the branches on the way to the edge (from,
+// index).
+fn climb(t: *Thread, q: *const Relation, from: u32, index: u32) -> u32 {
+    const f = t.*.f
+    var p = from
+    var way = index
+    var edge = true
+    var steps: u32 = 0
+    while steps < CLIMB {
+        steps += 1
+        if edge {
+            const n = &f.*.nodes[f.*.blocks[p].last]
+            if n.*.op == ops.BRIF && n.*.b != n.*.c {
+                const r = answer(f, q, ir.resolve(f, n.*.a), way == 0, 2)
+                if r != 2 { return r }
+            }
+        }
+        if p == f.*.entry { return 2 }
+        if f.*.blocks[p].predCount == 1 && (p >= t.*.blocks || t.*.joined[p] == 0) {
+            way = ir.predIndex(f, p, 0)
+            p = ir.predBlock(f, p, 0)
+            edge = true
+        } else if p < t.*.blocks && f.*.blocks[p].idom != NONE32 && f.*.blocks[p].idom != p {
+            p = f.*.blocks[p].idom
+            edge = false
+        } else {
+            return 2
+        }
+    }
+    return 2
+}
+
+// What block b's value v is when b is entered by its edge k: a constant
+// (true, its bits), or a value that is there at the edge's source
+// (`out`), or NONE32.
+fn onEdge(f: *ir.Func, b: u32, k: u32, value: u32, bits: *u64, out: *u32, depth: u32) -> bool {
+    const v = ir.resolve(f, value)
+    out.* = NONE32
+    const n = &f.*.nodes[v]
+    if n.*.op == ops.CONST && n.*.ty == ops.T_I64 {
+        out.* = v
+        bits.* = ir.constBits(f, v)
+        return true
+    }
+    if n.*.block != b {
+        out.* = v
+        return false
+    }
+    if n.*.op == ops.PHI {
+        const a = ir.resolve(f, ir.phiArg(f, v, k))
+        out.* = a
+        if f.*.nodes[a].op != ops.CONST || f.*.nodes[a].ty != ops.T_I64 { return false }
+        bits.* = ir.constBits(f, a)
+        return true
+    }
+    if depth == 0 || n.*.ty != ops.T_I64 { return false }
+    var x: u64 = 0
+    var y: u64 = 0
+    var ignored: u32 = NONE32
+    const wide = simplify.extensionBits(n.*.op)
+    if wide != 0 {
+        if !onEdge(f, b, k, n.*.a, &x, &ignored, depth - 1) { return false }
+        bits.* = if simplify.isSignExtension(n.*.op) { simplify.signExtend(x, wide) } else { x & simplify.lowMask(wide) }
+        return true
+    }
+    if n.*.op == ops.ICMP {
+        if f.*.nodes[ir.resolve(f, n.*.a)].ty != ops.T_I64 { return false }
+        if !onEdge(f, b, k, n.*.a, &x, &ignored, depth - 1) || !onEdge(f, b, k, n.*.b, &y, &ignored, depth - 1) { return false }
+        bits.* = simplify.compare(n.*.flags, x, y)
+        return true
+    }
+    if n.*.op == ops.AND || n.*.op == ops.OR || n.*.op == ops.XOR {
+        if !onEdge(f, b, k, n.*.a, &x, &ignored, depth - 1) || !onEdge(f, b, k, n.*.b, &y, &ignored, depth - 1) { return false }
+        bits.* = simplify.fold(n.*.op, x, y)
+        return true
+    }
+    return false
+}
+
+// The way block b's branch takes when it is entered by its edge k: 0 the
+// true one, 1 the false one, 2 not known.
+fn wayOf(t: *Thread, b: u32, k: u32) -> u32 {
+    const f = t.*.f
+    const cond = ir.resolve(f, f.*.nodes[f.*.blocks[b].last].a)
+    var bits: u64 = 0
+    var v: u32 = NONE32
+    if onEdge(f, b, k, cond, &bits, &v, 3) { return if bits != 0 { 0 } else { 1 } }
+    const from = ir.predBlock(f, b, k)
+    if from >= t.*.blocks && f.*.blocks[from].predCount != 1 { return 2 }
+    var q: Relation = undefined
+    if v != NONE32 {
+        if f.*.nodes[v].ty != ops.T_I64 { return 2 }
+        relate(f, &q, v)
+    } else {
+        // A compare of this block: of what its sides are on the edge.
+        const n = &f.*.nodes[cond]
+        if n.*.op != ops.ICMP { return 2 }
+        var x: u32 = NONE32
+        var y: u32 = NONE32
+        const p = n.*.flags
+        const left = onEdge(f, b, k, n.*.a, &bits, &x, 0)
+        const right = onEdge(f, b, k, n.*.b, &bits, &y, 0)
+        if x == NONE32 || y == NONE32 { return 2 }
+        q.whole = NONE32
+        sides(f, &q, x, p, y)
+        if !q.known { return 2 }
+    }
+    const r = climb(t, &q, from, ir.predIndex(f, b, k))
+    return if r == 2 { 2 } else { 1 - r }
+}
+
+// Whether the block may be copied, and its nodes the table then holds
+// (phis first); NONE32: it may not.
+fn survey(t: *Thread, u: *uses.Uses, b: u32, olds: [*]u32) -> u32 {
+    const f = t.*.f
+    const last = f.*.blocks[b].last
+    const cond = ir.resolve(f, f.*.nodes[last].a)
+    var count: u32 = 0
+    var phis: u32 = 0
+    var nodes: u32 = 0
+    var at = f.*.blocks[b].first
+    while at != last {
+        const n = &f.*.nodes[at]
+        if n.*.op == ops.PHI {
+            phis += 1
+            if phis > PHIS { return NONE32 }
+        } else if n.*.op == ops.CONST {
+            // (Moved to the entry when the block is copied: `lift`.)
+            at = n.*.next
+            continue
+        } else if at == cond && uses.count(u, at) == 1 {
+            // (Only the branch reads it: no copy.)
+            at = n.*.next
+            continue
+        } else {
+            nodes += 1
+            if nodes > COPY || !loops.copyable(f, at) { return NONE32 }
+        }
+        olds[count] = at
+        count += 1
+        at = n.*.next
+    }
+    return count
+}
+
+// The block's constants to the end of the entry: one definition serves
+// both copies, and a phi of a constant and itself stays a constant.
+fn lift(f: *ir.Func, b: u32) -> void {
+    const before = f.*.blocks[f.*.entry].last
+    var at = f.*.blocks[b].first
+    while at != NONE32 {
+        const next = f.*.nodes[at].next
+        if f.*.nodes[at].op == ops.CONST {
+            ir.unlink(f, at)
+            ir.insert(f, f.*.entry, before, at)
+        }
+        at = next
+    }
+}
+
+fn pin(t: *Thread, value: u32) -> void {
+    const f = t.*.f
+    if value == NONE32 { return }
+    const b = f.*.nodes[ir.resolve(f, value)].block
+    if b != NONE32 && b < t.*.blocks { t.*.pinned[b] = 1 }
+}
+
+// Block b's edges whose answer is `way` into a copy of it that jumps to
+// the answer's target.
+fn passBy(t: *Thread, u: *uses.Uses, b: u32, way: u32, ways: [*]u8, olds: [*]u32, news: [*]u32, count: u32, r: *loops.Repair) -> void {
+    const f = t.*.f
+    const copy = ir.newBlock(f)
+    if f.*.blocks[b].flags & ir.B_COLD != 0 { f.*.blocks[copy].flags |= ir.B_COLD }
+    var k: u32 = 0
+    var phis: u32 = 0
+    while k < count && f.*.nodes[olds[k]].op == ops.PHI { k += 1 }
+    phis = k
+    // (addPhi puts a phi in front: from the last to the first.)
+    while k > 0 {
+        k -= 1
+        news[k] = ir.addPhi(f, copy, f.*.nodes[olds[k]].ty)
+        f.*.sources[news[k]] = f.*.sources[olds[k]]
+    }
+    const taken = loops.words(f, phis)
+    var e: u32 = 0
+    var original: u32 = 0
+    while e < f.*.blocks[b].predCount {
+        if ways[original] != @intCast(u8, way) {
+            e += 1
+            original += 1
+            continue
+        }
+        k = 0
+        while k < phis {
+            taken[k] = ir.resolve(f, ir.phiArg(f, olds[k], e))
+            k += 1
+        }
+        const added = cfg.redirect(f, ir.predBlock(f, b, e), ir.predIndex(f, b, e), copy)
+        k = 0
+        while k < phis {
+            ir.setPhiArg(f, news[k], added, taken[k])
+            pin(t, taken[k])
+            k += 1
+        }
+        original += 1
+    }
+    k = phis
+    while k < count {
+        const node = loops.copyNode(f, olds[k])
+        loops.remap(f, node, olds, news, k)
+        ir.insert(f, copy, NONE32, node)
+        news[k] = node
+        const operands = ir.valueCount(f, node)
+        e = 0
+        while e < operands {
+            pin(t, ir.value(f, node, e))
+            e += 1
+        }
+        k += 1
+    }
+    const last = f.*.blocks[b].last
+    const target = ir.succ(f, b, way)
+    const jump = ir.add(f, copy, NONE32, ops.BR, ops.T_NONE, target, NONE32, NONE32)
+    f.*.sources[jump] = f.*.sources[last]
+    const from_b = ir.findPred(f, target, b, way)
+    const from_copy = ir.addPred(f, target, copy, 0)
+    var at = f.*.blocks[target].first
+    while at != NONE32 && f.*.nodes[at].op == ops.PHI {
+        const v = loops.mapped(f, olds, news, count, ir.phiArg(f, at, from_b))
+        ir.setPhiArg(f, at, from_copy, v)
+        pin(t, v)
+        at = f.*.nodes[at].next
+    }
+    // The block's values as others read them.
+    k = 0
+    while k < count {
+        const v = olds[k]
+        if f.*.nodes[v].ty != ops.T_NONE {
+            loops.repairStart(r, v, b, news[k], copy)
+            var j: u32 = 0
+            const readers = uses.count(u, v)
+            while j < readers {
+                const user = uses.at(u, v, j)
+                j += 1
+                const home = f.*.nodes[user].block
+                if home == b || home == NONE32 { continue }
+                const operands = ir.valueCount(f, user)
+                e = 0
+                while e < operands {
+                    const operand = ir.value(f, user, e)
+                    if operand != NONE32 && ir.resolve(f, operand) == v {
+                        const place = if f.*.nodes[user].op == ops.PHI { ir.predBlock(f, home, e) } else { home }
+                        const now = loops.reach(r, place)
+                        ir.setValue(f, user, e, now)
+                    }
+                    e += 1
+                }
+            }
+        }
+        k += 1
+    }
+}
+
+// One block. The number of rewrites.
+fn visit(t: *Thread, u: *uses.Uses, b: u32, olds: [*]u32, news: [*]u32, r: *loops.Repair) -> u32 {
+    const f = t.*.f
+    const blk = &f.*.blocks[b]
+    if blk.*.flags & ir.B_DEAD != 0 || blk.*.rpo == NONE32 || blk.*.predCount == 0 || t.*.pinned[b] != 0 { return 0 }
+    const last = blk.*.last
+    if f.*.nodes[last].op != ops.BRIF || f.*.nodes[last].b == f.*.nodes[last].c { return 0 }
+    const edges = blk.*.predCount
+    const ways = loops.marks(f, edges)
+    var known: [3]u32 = undefined
+    known[0] = 0
+    known[1] = 0
+    known[2] = 0
+    var k: u32 = 0
+    while k < edges {
+        const way = if f.*.blocks[ir.predBlock(f, b, k)].flags & ir.B_DEAD != 0 { @intCast(u32, 2) } else { wayOf(t, b, k) }
+        ways[k] = @intCast(u8, way)
+        known[@intCast(usize, way)] += 1
+        k += 1
+    }
+    if known[2] == edges { return 0 }
+    if known[0] == edges || known[1] == edges {
+        if !loops.spend(f.*.session) { return 0 }
+        cfg.foldBranch(f, b, if known[0] == edges { 0 } else { 1 })
+        return 1
+    }
+    if f.*.blocks[b].flags & ir.B_LOOP_HEAD != 0 || ir.succ(f, b, 0) == b || ir.succ(f, b, 1) == b { return 0 }
+    // (A copy that jumps back to a loop's header would be a second way
+    // round.)
+    var way: u32 = 0
+    while way < 2 {
+        const target = ir.succ(f, b, way)
+        if known[@intCast(usize, way)] != 0 && f.*.blocks[target].flags & ir.B_LOOP_HEAD != 0 && f.*.blocks[target].rpo <= f.*.blocks[b].rpo {
+            known[2] += known[@intCast(usize, way)]
+            known[@intCast(usize, way)] = 0
+            k = 0
+            while k < edges {
+                if ways[k] == @intCast(u8, way) { ways[k] = 2 }
+                k += 1
+            }
+        }
+        way += 1
+    }
+    if known[0] == 0 && known[1] == 0 { return 0 }
+    const count = survey(t, u, b, olds)
+    if count == NONE32 || b == f.*.entry { return 0 }
+    lift(f, b)
+    var made: u32 = 0
+    t.*.pinned[b] = 1
+    const first = r.*.madeCount
+    // (With every way known the block itself is the copy for one.)
+    way = 0
+    while way < 2 {
+        const own = way == 1 && known[2] == 0 && made != 0
+        if known[@intCast(usize, way)] != 0 && !own {
+            if !loops.spend(f.*.session) { break }
+            if made != 0 {
+                // (The edges the first copy took are gone; the marks
+                // close up with them.)
+                var from: u32 = 0
+                var to: u32 = 0
+                while from < edges {
+                    if ways[from] != 0 {
+                        ways[to] = ways[from]
+                        to += 1
+                    }
+                    from += 1
+                }
+            }
+            passBy(t, u, b, way, ways, olds, news, count, r)
+            made += 1
+        } else if own && f.*.nodes[f.*.blocks[b].last].op == ops.BRIF {
+            cfg.foldBranch(f, b, 1)
+        }
+        way += 1
+    }
+    loops.repairSettle(r, first)
+    // (The phis made are values the use lists do not know.)
+    k = first
+    while k < r.*.madeCount {
+        pin(t, r.*.made[k])
+        k += 1
+    }
+    return made
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    var total: u32 = 0
+    var round: u32 = 0
+    while round < ROUNDS {
+        if f.*.blockCount < 3 || f.*.blockCount > BLOCKS { break }
+        f.*.valid = 0
+        const forest = cfg.loops(f)
+        if f.*.flags & ir.F_IRREDUCIBLE != 0 { break }
+        cfg.dominators(f)
+        var state: Thread = undefined
+        const t = &state
+        t.*.f = f
+        t.*.blocks = f.*.blockCount
+        t.*.joined = loops.marks(f, t.*.blocks)
+        t.*.pinned = loops.marks(f, t.*.blocks)
+        var b: u32 = 0
+        while b < t.*.blocks {
+            if f.*.blocks[b].predCount != 1 { t.*.joined[b] = 1 }
+            b += 1
+        }
+        const u = uses.build(f)
+        const olds = loops.words(f, PHIS + COPY)
+        const news = loops.words(f, PHIS + COPY)
+        var repair: loops.Repair = undefined
+        loops.repairInit(f, &repair, t.*.blocks * 3 + 8)
+        var changes: u32 = 0
+        b = 0
+        while b < t.*.blocks && f.*.session.*.fuel != 0 {
+            changes += visit(t, u, b, olds, news, &repair)
+            b += 1
+        }
+        if changes == 0 { break }
+        total += changes
+        ir.sweep(f)
+        const tidied = clean.run(f)
+        f.*.valid = 0
+        round += 1
+    }
+    return total
+}

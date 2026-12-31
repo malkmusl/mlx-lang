@@ -1,6 +1,7 @@
 // sccp: constants, ranges and what the branches say (design 4.4).
 //
-// Three steps.
+// Two steps (what they leave, a branch whose answer only some ways into
+// its block know, is passes/thread.mlx's).
 //
 // 1. Sparse conditional propagation over the blocks the entry reaches
 //    along edges that can be taken. A value is "nothing yet", or a
@@ -23,20 +24,12 @@
 //    fact from a branch holds only below the branch, so that division
 //    may go when unread but may not move (C7).
 //
-// 3. Threading: a block that holds only phis and a `brif` on one of
-//    them (or on a compare of one with a constant) is passed by on
-//    every edge that brings a constant which decides the branch. Not a
-//    loop header, not in an irreducible function, and only when the
-//    block's phis are read by nothing but itself and the phis of its
-//    successors on its own edges (so no value loses its dominance).
-//
 // Nothing is derived from signed overflow (the operations wrap: a range
 // that could wrap is "anything"), from a shift count above 63, or from
 // code that is never reached other than leaving it alone.
 const ir = @import("../ir.mlx")
 const ops = @import("../ops.mlx")
 const cfg = @import("../cfg.mlx")
-const uses = @import("../uses.mlx")
 const clean = @import("./clean.mlx")
 const simplify = @import("./simplify.mlx")
 
@@ -55,7 +48,7 @@ pub const Range = struct {
     hi: i64
 }
 
-fn full(r: *Range) -> void {
+pub fn full(r: *Range) -> void {
     r.*.top = false
     r.*.lo = minI()
     r.*.hi = MAXI
@@ -157,10 +150,6 @@ const Sccp = struct {
     facts: [*]Fact
     factCount: u32
     factCap: u32
-    // Threading: the blocks one of whose values a passed-by edge now
-    // brings to a phi elsewhere. The use lists were built before that,
-    // so such a block is not passed by itself in this run.
-    pinned: [*]u8
 }
 
 fn pay(s: *Sccp) -> bool {
@@ -207,7 +196,7 @@ fn edgeLive(s: *Sccp, from: u32, index: u32) -> bool {
 // The range r of a value x cut by "x p y" for a y in [ylo, yhi]. A cut
 // that leaves nothing is not made (that place is never reached; nothing
 // is concluded from it).
-fn constrain(r: *Range, p: u8, ylo: i64, yhi: i64) -> void {
+pub fn constrain(r: *Range, p: u8, ylo: i64, yhi: i64) -> void {
     var lo = r.*.lo
     var hi = r.*.hi
     if p == ops.P_EQ {
@@ -795,7 +784,7 @@ fn rangeDeep(s: *Sccp, value: u32, out: *Range, depth: u32) -> void {
 fn rangeAt(s: *Sccp, value: u32, out: *Range) -> void { rangeDeep(s, value, out, 2) }
 
 // What "x p y" says of "x q y": 1 it holds, 0 it does not, 2 nothing.
-fn implied(p: u8, q: u8) -> u32 {
+pub fn implied(p: u8, q: u8) -> u32 {
     // A predicate as the set of orders it allows: 1 less, 2 equal,
     // 4 greater; bit 3: the unsigned order.
     var sp: u32 = 0
@@ -971,165 +960,6 @@ fn below(s: *Sccp) -> void {
     }
 }
 
-// --- step 3: threading ---
-
-// Whether the value v, made in block b, is read only in b and by the
-// phis of b's successors for b's own edges.
-fn staysHome(f: *ir.Func, u: *uses.Uses, b: u32, v: u32) -> bool {
-    var k: u32 = 0
-    const count = uses.count(u, v)
-    while k < count {
-        const user = uses.at(u, v, k)
-        k += 1
-        const n = &f.*.nodes[user]
-        if n.*.block == b { continue }
-        if n.*.op != ops.PHI { return false }
-        var p: u32 = 0
-        while p < f.*.blocks[n.*.block].predCount {
-            if ir.resolve(f, ir.phiArg(f, user, p)) == v && ir.predBlock(f, n.*.block, p) != b { return false }
-            p += 1
-        }
-    }
-    return true
-}
-
-// What the branch of block b does when its phi `phi` is the constant
-// `value`: 0 the true edge, 1 the false one, 2 not known.
-fn outcome(f: *ir.Func, b: u32, phi: u32, value: u64) -> u32 {
-    const t = &f.*.nodes[f.*.blocks[b].last]
-    const cond = ir.resolve(f, t.*.a)
-    if cond == phi { return if value != 0 { 0 } else { 1 } }
-    const nc = &f.*.nodes[cond]
-    if nc.*.op != ops.ICMP || nc.*.block != b { return 2 }
-    const x = ir.resolve(f, nc.*.a)
-    const y = ir.resolve(f, nc.*.b)
-    if x == phi && simplify.isConst(f, y) { return if simplify.compare(nc.*.flags, value, ir.constBits(f, y)) != 0 { 0 } else { 1 } }
-    if y == phi && simplify.isConst(f, x) { return if simplify.compare(nc.*.flags, ir.constBits(f, x), value) != 0 { 0 } else { 1 } }
-    return 2
-}
-
-// One block passed by on the edges that decide its branch. The number
-// of edges moved.
-fn threadBlock(s: *Sccp, u: *uses.Uses, b: u32) -> u32 {
-    const f = s.*.f
-    const blk = &f.*.blocks[b]
-    if blk.*.flags & (ir.B_LOOP_HEAD | ir.B_DEAD) != 0 || blk.*.rpo == NONE32 || blk.*.predCount < 2 || s.*.pinned[b] != 0 { return 0 }
-    const t = blk.*.last
-    if f.*.nodes[t].op != ops.BRIF || f.*.nodes[t].b == f.*.nodes[t].c { return 0 }
-    const yes = f.*.nodes[t].b
-    const no = f.*.nodes[t].c
-    if yes == b || no == b { return 0 }
-    // Phis, at most one compare of this block, the branch.
-    const cond = ir.resolve(f, f.*.nodes[t].a)
-    var phi: u32 = NONE32
-    var at = blk.*.first
-    while at != t {
-        const n = &f.*.nodes[at]
-        if n.*.op == ops.PHI {
-            if !staysHome(f, u, b, at) { return 0 }
-        } else if at == cond && n.*.op == ops.ICMP {
-            if uses.count(u, at) != 1 { return 0 }
-        } else if n.*.op != ops.CONST || !staysHome(f, u, b, at) {
-            return 0
-        }
-        at = n.*.next
-    }
-    if f.*.nodes[cond].op == ops.PHI && f.*.nodes[cond].block == b {
-        phi = cond
-    } else if f.*.nodes[cond].op == ops.ICMP && f.*.nodes[cond].block == b {
-        const x = ir.resolve(f, f.*.nodes[cond].a)
-        const y = ir.resolve(f, f.*.nodes[cond].b)
-        if f.*.nodes[x].op == ops.PHI && f.*.nodes[x].block == b && simplify.isConst(f, y) { phi = x } else if f.*.nodes[y].op == ops.PHI && f.*.nodes[y].block == b && simplify.isConst(f, x) { phi = y }
-    }
-    if phi == NONE32 || f.*.nodes[phi].ty != ops.T_I64 { return 0 }
-    var moved: u32 = 0
-    var k: u32 = 0
-    while k < f.*.blocks[b].predCount {
-        const arg = ir.resolve(f, ir.phiArg(f, phi, k))
-        const from = ir.predBlock(f, b, k)
-        const index = ir.predIndex(f, b, k)
-        var way: u32 = 2
-        if simplify.isConst(f, arg) && from != b && f.*.blocks[from].rpo != NONE32 { way = outcome(f, b, phi, ir.constBits(f, arg)) }
-        // (The last edge stays: the block keeps a way in until clean
-        // takes it.)
-        if way == 2 || f.*.blocks[b].predCount < 2 || f.*.session.*.fuel == 0 {
-            k += 1
-            continue
-        }
-        const target = if way == 0 { yes } else { no }
-        // What the target's phis took from this block, as this edge
-        // brings it: a phi of this block by its operand for the edge.
-        const from_b = ir.findPred(f, target, b, way)
-        var phis: u32 = 0
-        at = f.*.blocks[target].first
-        while at != NONE32 && f.*.nodes[at].op == ops.PHI {
-            phis += 1
-            at = f.*.nodes[at].next
-        }
-        var taken: [*]u32 = undefined
-        unsafe { taken = @ptrCast([*]u32, ir.alloc(f.*.session, (@intCast(usize, phis) + 1) * 4, 4)) }
-        var j: u32 = 0
-        var fits = true
-        at = f.*.blocks[target].first
-        while j < phis {
-            var v = ir.resolve(f, ir.phiArg(f, at, from_b))
-            if f.*.nodes[v].block == b {
-                if f.*.nodes[v].op == ops.PHI {
-                    v = ir.resolve(f, ir.phiArg(f, v, k))
-                } else if f.*.nodes[v].op != ops.CONST {
-                    fits = false
-                }
-            }
-            taken[j] = v
-            j += 1
-            at = f.*.nodes[at].next
-        }
-        // (A constant of this block that the target reads: it would
-        // have to be made again; left.)
-        j = 0
-        while j < phis && fits {
-            if f.*.nodes[taken[j]].block == b { fits = false }
-            j += 1
-        }
-        if !fits {
-            k += 1
-            continue
-        }
-        const pass = pay(s)
-        const added = cfg.redirect(f, from, index, target)
-        j = 0
-        at = f.*.blocks[target].first
-        while j < phis {
-            ir.setPhiArg(f, at, added, taken[j])
-            if f.*.nodes[taken[j]].block != from && f.*.nodes[taken[j]].block != NONE32 { s.*.pinned[f.*.nodes[taken[j]].block] = 1 }
-            j += 1
-            at = f.*.nodes[at].next
-        }
-        moved += 1
-        // (Edge k is gone: the next one has its number.)
-    }
-    return moved
-}
-
-fn thread(f: *ir.Func, s: *Sccp) -> void {
-    f.*.valid = 0
-    const forest = cfg.loops(f)
-    if f.*.flags & ir.F_IRREDUCIBLE != 0 { return }
-    const u = uses.build(f)
-    s.*.pinned = bytesFor(f, @intCast(usize, f.*.blockCount))
-    var moved: u32 = 0
-    const count = f.*.blockCount
-    var b: u32 = 0
-    while b < count {
-        moved += threadBlock(s, u, b)
-        b += 1
-    }
-    if moved != 0 {
-        f.*.valid = 0
-        const gone = clean.unreachable(f)
-    }
-}
-
 pub fn run(f: *ir.Func) -> u32 {
     var state: Sccp = undefined
     const s = &state
@@ -1164,7 +994,6 @@ pub fn run(f: *ir.Func) -> u32 {
         f.*.valid = 0
         const gone = clean.unreachable(f)
     }
-    thread(f, s)
     f.*.currentSource = saved_source
     if s.*.changes != 0 {
         ir.sweep(f)
