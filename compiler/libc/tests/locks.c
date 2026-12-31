@@ -246,6 +246,7 @@ static void *busy(void *given) {
     }
     return 0;
 }
+extern const char *mlxlibc_version(void) __attribute__((weak));
 static int out_of_child;
 static void last_words(void) { if (write(out_of_child, "end", 3) != 3) _exit(7); }
 static void the_child(int way) {
@@ -258,12 +259,14 @@ static void the_child(int way) {
     if (pthread_once(&begun, slowly) || once_runs != 2) _exit(4);
     if (fflush(stdout) || printf("%s", "") < 0) _exit(5);
     FILE *f = fopen("/dev/null", "w"); if (!f || fprintf(f, "x") != 1 || fclose(f)) _exit(6);
+    // (Who waits there is not in this process: its end waits for nobody.
+    // glibc's stands still.)
     pthread_cond_signal(&never);
+    if (mlxlibc_version && pthread_cond_destroy(&never)) _exit(8);
     if (way % 2) { atexit(last_words); pthread_exit(0); }
     last_words(); _exit(0);
 }
 // (glibc knows nothing of a fork by the system call: there only the real one.)
-extern const char *mlxlibc_version(void) __attribute__((weak));
 static void forks(void) {
     pthread_t t[5];
     for (intptr_t i = 0; i < 5; i++) pthread_create(&t[i], 0, busy, (void *)i);
