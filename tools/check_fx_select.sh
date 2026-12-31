@@ -89,6 +89,13 @@ for name in m_float_bits m_double_bits m_bits_float; do
     hasnot "$name" '^movq'
 done
 echo "ok   the bits of a float in memory go into the register they are wanted in"
+[[ $(code m_point_sum | grep -c '^picks') == 2 && $(code m_point_sum | grep -c '^pairs') == 1 ]] || fail "m_point_sum: not two picks and one pairs: $(code m_point_sum | tr '\n' ';')"
+hasnot m_point_sum '^(movq|shr|shl|or)'
+hasnot m_point_above '^(movq|shr)'
+has m_point_store '^pairs'
+hasnot m_point_store '^(movq|shl|or)'
+hasnot m_point_wide '^pairs'
+echo "ok   two floats in one register are taken apart and put together there, not by way of an integer"
 only m_equal_memory ucomis
 echo "ok   the float in memory is compared in place, whichever side it is"
 has m_low_byte '^test\.1 '

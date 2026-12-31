@@ -419,6 +419,10 @@ block from the end, so a value nobody asks for any more is not made.
 - Constants stored side by side with no other access between them are one
   store of 2, 4 or 8 bytes. The bits of a float in memory are loaded into
   the register they are wanted in.
+- Two floats that travel as one word (a point passed, returned or stored
+  whole) stay in the registers of floats: the upper one comes out with
+  `pshufd`, two are put together with `unpcklps`. The IR says it with
+  bitcasts, shifts by 32 and an `or`.
 - Of a commutative operation's operands the one is changed in place that
   the loop changes again, else the one that dies there and that no loop
   round it still needs. Of a choice's two values the one that dies is

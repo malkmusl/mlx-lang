@@ -227,6 +227,14 @@ APART long next_index(const int *p, long n, int stop) { long i = 0; while (++i <
 APART void copy_up(char *to, const char *from, long n) { while (n-- > 0) *to++ = (char)(*from++ + 1); }
 APART void shift_down(int *p, long n) { for (long i = 0; i + 1 < n; i++) { p[i] += p[i + 1]; p[i + 1] -= i; } }
 
+// Two floats in one register: taken apart, made, stored.
+struct Point { float x, y; };
+APART struct Point m_point_sum(struct Point a, struct Point b) { struct Point r = {a.x + b.x, a.y + b.y}; return r; }
+APART float m_point_above(struct Point a) { return a.y; }
+APART void m_point_store(unsigned long *out, float a, float b) { union { struct Point p; unsigned long word; } u = {{a, b}}; *out = u.word; }
+// (Not one: more than a float is below.)
+APART float m_point_wide(unsigned long low, float b) { union { struct { unsigned a, b; } n; float f[2]; unsigned long word; } u; u.f[0] = b; u.word = low | ((unsigned long)u.n.a << 32); return u.f[1] - u.f[0]; }
+
 int main(void) {
     Node a = {0, 77, 200, -5, 0x400, 1000, 1.5f, 2.5}, b = {&a, -9, 3, 4, 0x8001, -7, -2.0f, 0.25};
     m_shift_up(&a); m_shift_up(&b); m_shift_level(&a); m_shift_level(&b);
@@ -297,5 +305,10 @@ int main(void) {
     printf(" %ld %ld %g %ld %ld\n", m_local_address(9), m_outer_factor(heap, 8, 3), m_outer_float(some_floats, 3, 0.5f), m_number("1205", 10), m_number("7071!", 8));
     int few[8] = {3, 4, 9, 4, 7, 4, 1, 0};
     printf("%d %d %d %d %d %d\n", m_if_body(few, 7, 4), m_if_calls(few, 7, 4), m_no_pointer(0), m_no_pointer(&a), m_search(few, 8, 4), m_search(few, 8, 1000));
+    struct Point corner = {1.5f, -2.0f}, by = {0.25f, 8.0f};
+    unsigned long word = 0;
+    m_point_store(&word, 3.0f, -0.0f);
+    by = m_point_sum(corner, by);
+    printf("%g %g %g %lx %g\n", by.x, by.y, m_point_above(corner), word, m_point_wide(0x3F800000ul, 4.0f));
     return 0;
 }
