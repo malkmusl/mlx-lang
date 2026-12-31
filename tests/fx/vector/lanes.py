@@ -1,7 +1,9 @@
 # lanes.py SEED COUNT: random functions whose stores are rows of the
 # same (or nearly the same) operation, in the fx text form: loads of 1 to
 # 8 bytes, integer and float operations lane by lane, words put together
-# and taken apart by shifts, masks, vectors in between.
+# and taken apart by shifts, masks, vectors in between; some with other
+# stores among them, some cut into several blocks (a row's loads and its
+# stores in different ones).
 import random, sys
 seed, count = int(sys.argv[1]), int(sys.argv[2])
 R = random.Random(seed)
@@ -114,7 +116,22 @@ for index in range(count):
         order = list(range(lanes))
         if R.random() < 0.3: R.shuffle(order)
         for i in order: f.e('store.%d %s + %d, %s !w' % (width, base, at + i * width, values[i]))
+    if R.random() < 0.3:
+        for i in range(R.randint(1, 3)):
+            # (Behind a load, near what it read.)
+            width = R.choice([1, 2, 4, 8])
+            reads = [k for k, l in enumerate(f.l) if '= load' in l]
+            if not reads: break
+            k = R.choice(reads)
+            words = f.l[k].split()
+            f.l.insert(k + 1, 'store.%d %s + %d, %s !w' % (width, words[4], max(0, int(words[6]) + R.randint(-2, 3) * width), R.choice(f.p)))
+    if R.random() < 0.4:
+        cuts = R.sample(range(3, len(f.l) + 1), min(R.randint(1, 3), len(f.l) - 2))
+        if R.random() < 0.7: cuts = [max([k for k, l in enumerate(f.l) if '= load' in l] + [2]) + 1]
+        cuts.sort(reverse=True)
+        for i, at in enumerate(cuts): f.l[at:at] = ['BR b%d' % (len(cuts) - i), 'b%d:' % (len(cuts) - i)]
+        f.l = ['br ' + l[3:] if l[:3] == 'BR ' else l for l in f.l]
     f.e('ret %s' % f.p[0])
     print('func @r%d_%d sysv (int, int, int) -> (int) {\nb0: ; entry' % (seed, index))
-    for l in f.l: print('  ' + l)
+    for l in f.l: print(l if l[-1] == ':' else '  ' + l)
     print('}')

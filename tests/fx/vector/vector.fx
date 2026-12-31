@@ -482,3 +482,23 @@ b0: ; entry
   store.8 v0 + 8, v4 !w
   ret v0
 }
+func @otherblock sysv (int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: i64 = load.4 v0 + 0 !w
+  v4: i64 = load.4 v0 + 4 !w
+  store.4 v0 + 8, v2 !w
+  v5: i64 = load.4 v0 + 8 !w
+  v6: i64 = load.4 v0 + 12 !w
+  brif v2, b1, b2
+b1:
+  store.4 v1 + 0, v3 !w
+  store.4 v1 + 4, v4 !w
+  store.4 v1 + 8, v5 !w
+  store.4 v1 + 12, v6 !w
+  ret
+b2:
+  ret
+}
