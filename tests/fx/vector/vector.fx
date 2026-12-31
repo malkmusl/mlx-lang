@@ -502,3 +502,17 @@ b1:
 b2:
   ret
 }
+func @made sysv (int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: f32 = const 0x3f800000
+  v2: v128 = vsplat v1, 4
+  v3: v128 = load.16 v0 + 0 !w
+  v4: v128 = vop addps v3, v2
+  store.16 v0 + 16, v4 !w
+  v5: v128 = vconst 0x0 0x0
+  v6: v128 = vinsert v5, v1, 3, 4
+  v7: v128 = vop addps v3, v6
+  store.16 v0 + 32, v7 !w
+  ret v0
+}

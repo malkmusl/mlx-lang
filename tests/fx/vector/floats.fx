@@ -296,3 +296,59 @@ b3:
   store.8 v0 + 8, v5 !w
   ret v0
 }
+func @folds sysv (int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = const 1
+  v2: i64 = const 1132396544
+  v3: f32 = bitcast v2
+  v4: f32 = itof v1
+  v5: f32 = fdiv v4, v3
+  v6: i64 = bitcast v5
+  v7: v128 = vconst 0x0 0x0
+  v8: v128 = vinsert v7, v6, 0, 4
+  v9: v128 = vop pshufd.0 v8
+  v10: v128 = load.16 v0 + 0 !w
+  v11: v128 = vop mulps v9, v10
+  store.16 v0 + 16, v11 !w
+  v12: f64 = fext v3
+  v13: f64 = itof v1
+  v14: f64 = fdiv v13, v12
+  v15: f64 = fsub v14, v12
+  store.8 v0 + 32, v15 !w
+  v16: f64 = fmul v15, v14
+  v17: f32 = ftrunc v16
+  store.4 v0 + 40, v17 !w
+  ret v0
+}
+func @flags sysv (int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = const 0
+  v2: f32 = bitcast v1
+  v3: i64 = const 1065353216
+  v4: f32 = bitcast v3
+  v5: f32 = fdiv v4, v2
+  store.4 v0 + 0, v5 !w
+  v6: i64 = const 2139095039
+  v7: f32 = bitcast v6
+  v8: f32 = fmul v7, v7
+  store.4 v0 + 4, v8 !w
+  v9: i64 = const 8388608
+  v10: f32 = bitcast v9
+  v11: f32 = fmul v10, v10
+  store.4 v0 + 8, v11 !w
+  v12: i64 = const 2143289344
+  v13: f32 = bitcast v12
+  v14: f32 = fadd v13, v4
+  store.4 v0 + 12, v14 !w
+  v15: i64 = const 1056964608
+  v16: f32 = bitcast v15
+  v17: f32 = fmul v10, v16
+  store.4 v0 + 16, v17 !w
+  v18: i64 = const 5183643171103440896
+  v19: f64 = bitcast v18
+  v20: f32 = ftrunc v19
+  store.4 v0 + 20, v20 !w
+  ret v0
+}

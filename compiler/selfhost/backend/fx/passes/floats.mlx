@@ -23,6 +23,13 @@
 //    eight bytes, a float kept in a union) that is read as a float
 //    becomes a phi of floats, with the phis it goes through.
 //
+// 4. A constant's bits taken as a float are a float constant, and
+//    arithmetic on constants (`1 / 255.0f`, an integer constant as a
+//    float) is the constant it gives, rounded to nearest as g++ does
+//    without -frounding-math. What the processor would flag stays: a
+//    division by zero, anything that is no number, too great or too
+//    small for a normal one.
+//
 // Only in functions that go to the machine directly (Config.vectors):
 // the old back end's LIR has no such operation.
 const ir = @import("../ir.mlx")
@@ -341,6 +348,92 @@ fn floatPhi(w: *Web, phi: u32, ty: u8) -> u32 {
     return w.*.made[0]
 }
 
+// --- constants ---
+
+// The bits of the float constant `value`; false: it is none.
+fn constantOf(f: *ir.Func, value: u32, bits: *u64) -> bool {
+    const id = ir.resolve(f, value)
+    const n = &f.*.nodes[id]
+    if !ops.isFloat(n.*.ty) || (n.*.op != ops.BITCAST && n.*.op != ops.CONST) { return false }
+    const from = if n.*.op == ops.CONST { id } else { ir.resolve(f, n.*.a) }
+    if f.*.nodes[from].op != ops.CONST { return false }
+    bits.* = ir.constBits(f, from)
+    if n.*.ty == ops.T_F32 { bits.* &= 0xFFFFFFFF }
+    return true
+}
+
+// Zero, or a normal number.
+fn tame(bits: u64, ty: u8) -> bool {
+    if ty == ops.T_F32 {
+        const exponent = (bits >> 23) & 0xFF
+        return bits & 0x7FFFFFFF == 0 || (exponent != 0 && exponent != 0xFF)
+    }
+    const exponent = (bits >> 52) & 0x7FF
+    return bits & 0x7FFFFFFFFFFFFFFF == 0 || (exponent != 0 && exponent != 0x7FF)
+}
+
+fn isZero(bits: u64, ty: u8) -> bool { return bits & (if ty == ops.T_F32 { 0x7FFFFFFF } else { 0x7FFFFFFFFFFFFFFF }) == 0 }
+
+fn bits32(value: f32) -> u64 { return @intCast(u64, @bitCast(u32, value)) }
+fn single(bits: u64) -> f32 { return @bitCast(f32, @intCast(u32, bits & 0xFFFFFFFF)) }
+
+fn arithmetic(op: u16, ty: u8, x: u64, y: u64) -> u64 {
+    if ty == ops.T_F32 {
+        const a = single(x)
+        const b = single(y)
+        if op == ops.FADD { return bits32(a + b) }
+        if op == ops.FSUB { return bits32(a - b) }
+        if op == ops.FMUL { return bits32(a * b) }
+        return bits32(a / b)
+    }
+    const a: f64 = @bitCast(f64, x)
+    const b: f64 = @bitCast(f64, y)
+    if op == ops.FADD { return @bitCast(u64, a + b) }
+    if op == ops.FSUB { return @bitCast(u64, a - b) }
+    if op == ops.FMUL { return @bitCast(u64, a * b) }
+    return @bitCast(u64, a / b)
+}
+
+// The node's value when its operands are constants (NONE32: it stays).
+fn folded(f: *ir.Func, id: u32) -> u32 {
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    const ty = n.*.ty
+    var x: u64 = 0
+    var y: u64 = 0
+    var value: u64 = 0
+    if op == ops.BITCAST {
+        if !constantOf(f, id, &x) { return NONE32 }
+        return ir.constant(f, n.*.block, id, ty, x)
+    }
+    if op == ops.ITOF {
+        const from = ir.resolve(f, n.*.a)
+        if f.*.nodes[from].op != ops.CONST { return NONE32 }
+        const integer = @bitCast(i64, ir.constBits(f, from))
+        value = if ty == ops.T_F32 { bits32(@floatFromInt(f32, integer)) } else { @bitCast(u64, @floatFromInt(f64, integer)) }
+    } else if op == ops.FEXT || op == ops.FTRUNC {
+        const other = if op == ops.FEXT { ops.T_F32 } else { ops.T_F64 }
+        if !constantOf(f, n.*.a, &x) || !tame(x, other) { return NONE32 }
+        if op == ops.FEXT {
+            value = @bitCast(u64, @floatCast(f64, single(x)))
+        } else {
+            const wide: f64 = @bitCast(f64, x)
+            value = bits32(@floatCast(f32, wide))
+        }
+        if isZero(value, ty) && !isZero(x, other) { return NONE32 }
+    } else {
+        if !constantOf(f, n.*.a, &x) || !constantOf(f, n.*.b, &y) || !tame(x, ty) || !tame(y, ty) { return NONE32 }
+        if op == ops.FDIV && isZero(y, ty) { return NONE32 }
+        value = arithmetic(op, ty, x, y)
+        // (Too small for any float at all.)
+        if isZero(value, ty) && !isZero(x, ty) && !isZero(y, ty) && op != ops.FADD && op != ops.FSUB { return NONE32 }
+    }
+    if !tame(value, ty) { return NONE32 }
+    return ir.constant(f, f.*.nodes[id].block, id, ty, value)
+}
+
+fn isArithmetic(op: u16) -> bool { return op == ops.FADD || op == ops.FSUB || op == ops.FMUL || op == ops.FDIV || op == ops.ITOF || op == ops.FEXT || op == ops.FTRUNC }
+
 pub fn run(f: *ir.Func) -> u32 {
     if !f.*.session.*.config.vectors { return 0 }
     var web: Web = undefined
@@ -359,7 +452,7 @@ pub fn run(f: *ir.Func) -> u32 {
             const next = f.*.nodes[id].next
             const op = f.*.nodes[id].op
             const ty = f.*.nodes[id].ty
-            if !ops.isFloat(ty) || (op != ops.BITCAST && op != ops.PHI && op != ops.LOAD) {
+            if !ops.isFloat(ty) || (op != ops.BITCAST && op != ops.PHI && op != ops.LOAD && !isArithmetic(op)) {
                 id = next
                 continue
             }
@@ -367,12 +460,15 @@ pub fn run(f: *ir.Func) -> u32 {
             var made: u32 = NONE32
             var c: Choice = undefined
             const width: u32 = if ty == ops.T_F32 { 4 } else { 8 }
-            if op == ops.LOAD {
+            if isArithmetic(op) {
+                made = folded(f, id)
+            } else if op == ops.LOAD {
                 made = throughAddress(f, id)
             } else if op == ops.PHI {
                 if choice(f, id, &c) { made = smaller(f, c.cond, c.yes, c.no, ty, ir.firstNonPhi(f, b)) }
             } else {
-                made = vector.wholeFloat(f, id, ty)
+                made = folded(f, id)
+                if made == NONE32 { made = vector.wholeFloat(f, id, ty) }
                 if made == NONE32 {
                     const word = vector.wholeWord(f, id, width)
                     if word != NONE32 && (choice(f, word, &c) || masked(f, word, width, &c)) { made = smaller(f, c.cond, floatIn(f, c.yes, ty), floatIn(f, c.no, ty), ty, id) }

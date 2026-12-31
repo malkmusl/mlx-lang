@@ -174,10 +174,9 @@ make the same calls in the same order with the same arguments and
 reachable memory, and leave the same memory behind. Which objects a
 callee can reach is found while running, from the values. A run that
 meets what the interpreter does not model (32-bit value types, the
-packed conversions, square roots and reciprocals, conversions between
-integers and floats, square root, rounding, checked
-arithmetic, count of leading zeros, byte swap) or reaches its step
-limit gives no verdict; that is counted, never taken for "the same".
+packed conversions, square roots and reciprocals, square root, rounding,
+checked arithmetic, count of leading zeros, byte swap) or reaches its
+step limit gives no verdict; that is counted, never taken for "the same".
 
 ## Switches
 
@@ -188,7 +187,7 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX` and
 |---|---|
 | `MLX_FX=0\|1\|2` | off; on without the inliner and the loop passes; all passes |
 | `MLX_FX_VERIFY=0\|1\|2` | the verifier: never; after a pass that changed something (default); after every pass, and memory given back to the arena is overwritten with 0xA5, so that a pass reading what it gave back fails at once |
-| `MLX_FX_SELFCHECK=N` | after every pass, compare with the form before it on N inputs |
+| `MLX_FX_SELFCHECK=N` | after every pass, compare with the form before it on N inputs; with `MLX_FX_DUMP` a difference shows how both runs ended and both texts |
 | `MLX_FX_PASSES=-gvn,+licm,none,all` | passes off and on by name |
 | `MLX_FX_FUNCTION=TEXT` | only functions whose name holds TEXT |
 | `MLX_FX_LIMIT=N` | only the first N functions |
@@ -335,7 +334,9 @@ runs on a function with an irreducible loop.
   whose header phis, run from their constants, leave after at most 8
   turns (turns x nodes at most 64) is laid out turn after turn. A loop
   over lanes (one block that stores and calls nothing) may have 16 turns
-  and 96 nodes where the client takes vectors.
+  and 96 nodes where the client takes vectors; there the counters and
+  the arithmetic on them alone do not count, for they are constants in
+  every copy.
 - switches: a tree of `brif (icmp x, constant)` over one value is asked
   what it does by walking it for every constant it compares with, the
   neighbours of each and the ends of the number line. Dense (5 runs of
@@ -385,7 +386,18 @@ operand when the second is a NaN). Everything is plain x86-64.
   (a phi, a select of the bits, `(a & m) | (b & ~m)`, a load through the
   address `std::min` chose) becomes `fmin` or `fmax`. `<=` and `>=` stay
   a branch: they choose the other zero. A float that went through
-  integer registers only to come back is itself.
+  integer registers only to come back is itself. Arithmetic and
+  conversions of constants are done here, except a division by zero and
+  whatever is no normal number or zero before or after: those stay for
+  the program to run into.
+- **Constants from memory.** A float or vector constant is a node of
+  its own type (`const` of `f32`, `f64`; `vconst`). The selection writes
+  zero as `pxor`, a float that is only stored as an integer immediate,
+  and the rest as reads of the client's pool (`Client.resolve` with
+  `G_CONSTANT`: 4, 8 or 16 bytes, each value once in the program): as
+  the memory operand of the packed operation that alone reads it, else
+  as one load the allocator may repeat instead of a spill. The load
+  stands with the reader unless the reader is in a deeper loop.
 - `passes/vector.mlx` holds three passes. `vector` puts a row of
   sixteen bytes that was taken apart lane by lane together again and
   drops moves of lanes that change nothing; it runs in the summaries too,

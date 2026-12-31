@@ -116,3 +116,62 @@ b3:
 b4:
   ret v5
 }
+func @counted sysv (int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 0
+  v3: i64 = const 1
+  v4: i64 = const 2
+  v5: i64 = const 8
+  v30: i64 = const 5
+  v31: i64 = const 7
+  br b1
+b1:
+  v6: i64 = phi [b0: v2] [b1: v20]
+  v7: i64 = shl v6, v4
+  v8: i64 = add v0, v7
+  v9: i64 = add v1, v7
+  v32: i64 = add v7, v5
+  v33: i64 = xor v32, v3
+  v34: i64 = and v33, v5
+  v35: i64 = add v34, v3
+  v10: i64 = load.4s v8 + 0 !w
+  v11: i64 = load.4s v9 + 0 !w
+  v12: i64 = add v10, v11
+  v13: i64 = xor v12, v30
+  v14: i64 = add v13, v31
+  v15: i64 = xor v14, v35
+  store.4 v8 + 0, v15 !w
+  v20: i64 = add v6, v3
+  v21: i64 = icmp.ult v20, v5
+  brif v21, b1, b2
+b2:
+  ret
+}
+func @busy sysv (int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 0
+  v3: i64 = const 1
+  v4: i64 = const 2
+  v5: i64 = const 16
+  v30: i64 = const 5
+  br b1
+b1:
+  v6: i64 = phi [b0: v2] [b1: v20]
+  v7: i64 = shl v6, v4
+  v8: i64 = add v0, v7
+  v9: i64 = add v1, v7
+  v10: i64 = load.4s v8 + 0 !w
+  v11: i64 = load.4s v9 + 0 !w
+  v12: i64 = add v10, v11
+  v13: i64 = xor v12, v30
+  store.4 v8 + 0, v13 !w
+  v20: i64 = add v6, v3
+  v21: i64 = icmp.ult v20, v5
+  brif v21, b1, b2
+b2:
+  ret
+}
