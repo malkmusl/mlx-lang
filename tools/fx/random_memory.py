@@ -3,7 +3,8 @@
 memory, for the passes that forward, join, drop and move loads and stores
 and that take objects apart: pointers that may meet at any offset, accesses
 of 1 to 8 bytes over each other, copies and clearings of a few bytes, whole
-structs beside their fields and bytes, locals whose address leaves in one
+structs beside their fields and bytes, rows of members read in one width
+and written in another, locals whose address leaves in one
 branch, volatile accesses, loops that read and write what others hold.
 Each function's result and the memory it leaves go into one hash, printed
 (compile the reference with -fno-strict-aliasing)."""
@@ -79,7 +80,19 @@ class Gen:
         if k < 0.76:
             name = r.choice(self.areas)[0]
             return [f"{pad}if ({self.value()} & {r.choice([1, 2, 4])}) sum += leave((unsigned char *){name});"]
-        if k < 0.80: return [f"{pad}sum = mix(sum, (unsigned long){self.value()});"]
+        if k < 0.78: return [f"{pad}sum = mix(sum, (unsigned long){self.value()});"]
+        if k < 0.83:
+            # Members decoded: a row read in one width and written in another.
+            n = r.choice([2, 2, 3, 4, 8])
+            (t, size), (u, wide) = r.choice(INTS), r.choice([x for x in INTS if x[1] * n <= 40])
+            if size * n > 40: t, size = "unsigned char", 1
+            name = f"r{self.rows}"
+            self.rows += 1
+            order = list(range(n))
+            if r.random() < 0.3: r.shuffle(order)
+            return [f"{pad}{{ {t} *{name} = ({t} *){self.place(size * n)}; {u} *{name}w = ({u} *){self.place(wide * n)};"] + \
+                   [f"{pad}  {u} {', '.join(f'{name}_{i} = ({u}){name}[{i}]' for i in order)};"] + \
+                   [f"{pad}  {' '.join(f'{name}w[{i}] = {name}_{i};' for i in (order if r.random() < 0.5 else range(n)))} }}"]
         if depth == 0: return [f"{pad}sum += (unsigned long){self.value()};"]
         if k < 0.91:
             keep = len(self.values)
@@ -120,6 +133,7 @@ class Gen:
         self.values = ["a", "b"]
         self.fresh = []
         self.loops = 0
+        self.rows = 0
         locals_ = []
         for i in range(r.randrange(4)):
             kind = r.choice(["struct A", "struct B", "struct C", "long", "bytes", "bytes"])

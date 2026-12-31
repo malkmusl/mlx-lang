@@ -13,9 +13,14 @@ const cir = @import("./ir.mlx")
 const ast = @import("./ast.mlx")
 const irgen = @import("./irgen.mlx")
 const gen = @import("./gen.mlx")
+const parts = @import("./parts.mlx")
+const standard = @import("./standard.mlx")
+const state = @import("./state.mlx")
+const types = @import("./types.mlx")
 const x86 = @import("./x86.mlx")
 const encoder = @import("../../compiler/selfhost/backend/x86_64/encoder.mlx")
 const target = @import("../../compiler/selfhost/backend/x86_64/target.mlx")
+const relocatable = @import("../../compiler/selfhost/object/relocatable.mlx")
 const heap = @import("std.heap")
 const lir = @import("../../compiler/selfhost/ir/lir.mlx")
 const type_store = @import("../../compiler/selfhost/sema/types/store.mlx")
@@ -34,6 +39,8 @@ pub var simpleAllocator: bool = false // (per run)
 pub var check: bool = false // (per run)
 pub var limit: u64 = 0xFFFFFFFFFFFFFFFF // (per run)
 pub var fuel: u64 = 0xFFFFFFFFFFFFFFFF // (per run)
+// The steps of the back end's own machine code left out (client.PLAIN_*).
+pub var plain: u32 = 0 // (per run)
 pub var maxNodes: u32 = 400000 // (per run)
 pub var passesPointer: usize = 0 // (per run)
 pub var passesLength: usize = 0 // (per run)
@@ -47,12 +54,19 @@ pub var dumpLength: usize = 0 // (per run)
 // to emit it.
 pub var emitted: bool = false // (per run)
 // The inliner (MLX_FX=2): at most so many calls inlined (to find the
-// one that breaks a program), and its three sizes (MLX_FX_INLINE_BASE,
-// _HOT and _DECLARED; 0: the back end's own).
+// one that breaks a program), and its sizes (MLX_FX_INLINE_BASE, _HOT,
+// _DECLARED, _LOOP, _RARE, _AGAIN and _GROWTH; 0: the back end's own).
 pub var inlineLimit: u64 = 0xFFFFFFFFFFFFFFFF // (per run)
 pub var inlineBase: u32 = 0 // (per run)
 pub var inlineHot: u32 = 0 // (per run)
 pub var inlineDeclared: u32 = 0 // (per run)
+pub var inlineLoop: u32 = 0 // (per run)
+pub var inlineRare: u32 = 0 // (per run)
+pub var inlineAgain: u32 = 0 // (per run)
+pub var inlineCopies: u32 = 0 // (per run)
+pub var inlineCarried: u32 = 0 // (per run)
+pub var inlineFolded: u32 = 0 // (per run)
+pub var inlineGrowth: u32 = 0 // (per run)
 
 var session: fir.Session = undefined // (per run)
 var ready: bool = false // (per run)
@@ -83,9 +97,45 @@ fn external(context: *anyopaque, word: usize, operands: usize, out: *client.Exte
         return
     }
     out.*.kind = client.X_OPAQUE
+    // One instruction without operands (int3, pause, the fences) is a text
+    // of its own; after __builtin_trap's nothing runs.
+    if word & (255 | irgen.ASM_LAST) == irgen.EXT_ASM | irgen.ASM_LAST {
+        out.*.kind = client.X_TRAP
+        out.*.payload = 0
+    }
     // An asm block reads registers and the frame by its own text: the
     // function stays with the old back end.
-    if kind == irgen.EXT_ASM || kind == irgen.EXT_ASM_CODE || kind == irgen.EXT_ASM_FIXED { out.*.refused = true }
+    if kind == irgen.EXT_ASM_CODE { out.*.refused = true }
+    // An intrinsic's bytes (builtins.fixedAsmNode) read their operands
+    // from rdi, rsi and rdx and nothing else of the function.
+    if kind == irgen.EXT_ASM_FIXED {
+        const n = ast.node(word >> 8)
+        if n.*.extra != 0 || backendLir {
+            out.*.refused = true
+            return
+        }
+        out.*.kind = client.X_CODE
+        unsafe { out.*.code = @ptrFromInt([*]const u8, @intCast(usize, n.*.high)) }
+        out.*.codeLength = @intCast(usize, n.*.label)
+    }
+}
+
+// The function whose address the EXT_GLOBAL word is, named as ir.mlx's
+// direct call names it. (Its use is noted already: ir.mlx's globalAddress
+// did, or the body it came with.)
+fn function(context: *anyopaque, word: usize, out: *client.FunctionRef) -> bool {
+    if level < 2 || word & 255 != irgen.EXT_GLOBAL { return false }
+    const o = word >> 8
+    if !ast.obj(o).*.isFunction { return false }
+    const d = ast.obj(o).*.definition
+    const defined = d != 0 && ast.obj(d).*.isDefinition
+    const name = if defined { ast.obj(d).*.symbol } else { gen.linkNameOf(o) }
+    if name == 0 { return false }
+    noteCall(0, base.nameAddress(name), o, 0)
+    unsafe { out.*.name = @ptrFromInt([*]const u8, base.nameAddress(name)) }
+    out.*.length = base.nameOf(name).length
+    out.*.client = if defined { d } else { 0 }
+    return true
 }
 
 fn memzeroWord(context: *anyopaque, bytes: usize) -> usize { return irgen.EXT_MEMZERO | (bytes << 8) }
@@ -150,7 +200,7 @@ pub fn setState(o: usize, state: u8) -> void {
 fn summary(context: *anyopaque, sym_client: usize, out: *client.Summary) -> u8 {
     const state = stateOf(sym_client)
     if state == client.SUMMARY_BODY { out.* = sumAt(bodySums, bodySlot(bodyObjects, bodyCapacity, sym_client)).* }
-    return state
+    return if state == REFUSED { client.SUMMARY_OPAQUE } else { state }
 }
 
 // The function objects of the LIR symbols of the function being
@@ -238,8 +288,158 @@ fn noteSymbol(index: usize, o: usize) -> void {
     }
     base.putWord(symObjects + index * 8, o)
 }
-fn resolve(context: *anyopaque, sym_client: usize, out: *client.GlobalRef) -> void {}
-fn constantBytes(context: *anyopaque, sym_client: usize, offset: usize, bytes: usize, out: [*]u8) -> bool { return false }
+// The bytes of a literal, a table or a const object defined here, as
+// parts.place gives them to the object file. Not one that another file's
+// definition may stand for (weak, but a C++ inline variable's are all
+// the same), and not where an address is.
+fn constantBytes(context: *anyopaque, word: usize, offset: usize, bytes: usize, out: [*]u8) -> bool {
+    if level < 2 || word & 255 != irgen.EXT_GLOBAL { return false }
+    var o = word >> 8
+    if !ast.obj(o).*.isDefinition && ast.obj(o).*.definition != 0 { o = ast.obj(o).*.definition }
+    const known = ast.obj(o)
+    if known.*.isFunction || !known.*.isDefinition || known.*.isLocal || known.*.isThreadLocal || known.*.isTentative || known.*.isKept || known.*.initData == 0 { return false }
+    if known.*.isWeak && !standard.cpp { return false }
+    if types.at(known.*.ty).*.incomplete || !parts.isConstant(o) { return false }
+    const size = types.size(known.*.ty)
+    if size <= 0 || offset > @intCast(usize, size) || bytes > @intCast(usize, size) - offset { return false }
+    var r = known.*.relocations
+    while r != 0 {
+        const at = @intCast(usize, ast.relocation(r).*.offset)
+        if at < offset + bytes && offset < at + 8 { return false }
+        r = ast.relocation(r).*.next
+    }
+    var k: usize = 0
+    while k < bytes {
+        unsafe { out[k] = @intCast(u8, base.get8(known.*.initData + offset + k)) }
+        k += 1
+    }
+    return true
+}
+
+// The back end's own constant data: an array nobody can name, as a
+// string literal is one.
+fn table(context: *anyopaque, bytes: [*]const u8, count: usize, width: usize) -> usize {
+    const element = if width == 1 { types.ucharOf() } else if width == 2 { types.ushortOf() } else if width == 4 { types.uintOf() } else { types.ulongOf() }
+    const o = ast.newObj(0, types.arrayOf(element, @intCast(i64, count)), 0)
+    const made = ast.obj(o)
+    made.*.isStatic = true
+    made.*.isDefinition = true
+    made.*.isLiteral = true
+    made.*.definition = o
+    made.*.alignment = @intCast(i64, width)
+    const data = base.alloc(count * width)
+    var k: usize = 0
+    while k < count * width {
+        unsafe { base.put8(data + k, bytes[k]) }
+        k += 1
+    }
+    made.*.initData = data
+    state.addGlobal(o)
+    return (o << 8) | irgen.EXT_GLOBAL
+}
+
+// What is known of the function a direct call of the name `name` calls:
+// whether it is C's (the unit declares it and has no body of it), and
+// whether it returns.
+fn callee(context: *anyopaque, name: [*]const u8, length: usize) -> u32 {
+    if level < 2 { return 0 }
+    const o = calledObject(@intFromPtr(name))
+    if o == 0 { return 0 }
+    const d = ast.obj(o).*.definition
+    var bits: u32 = 0
+    if ast.obj(o).*.isNoreturn || (d != 0 && ast.obj(d).*.isNoreturn) { bits |= client.CALLEE_NORETURN }
+    if (d == 0 || !ast.obj(d).*.isDefinition) && !ast.obj(o).*.isDefinition && (!standard.cpp || ast.obj(o).*.externC) { bits |= client.CALLEE_LIBC }
+    return bits
+}
+
+
+fn nameAt(name: u32) -> [*]const u8 {
+    unsafe { return @ptrFromInt([*]const u8, base.nameAddress(name)) }
+}
+
+// How the code reaches a global object (gen.globalAddress's rules: this
+// is that function for code that is not written yet), and that it is
+// referred to. The word is irgen's EXT_GLOBAL one.
+fn resolve(context: *anyopaque, sym_client: usize, out: *client.GlobalRef) -> void {
+    if out.*.kind == client.G_ASKED {
+        asked(sym_client, out)
+        return
+    }
+    if out.*.kind == client.G_CONSTANT {
+        out.*.data = floatConstant(out.*.data, out.*.high, out.*.length)
+        out.*.kind = client.G_DATA
+        out.*.loadable = true
+        return
+    }
+    const given = sym_client >> 8
+    const o = ast.functionTarget(given)
+    const d = ast.obj(o).*.definition
+    out.*.loadable = false
+    out.*.data = 0
+    if ast.obj(o).*.isThreadLocal || (d != 0 && ast.obj(d).*.isThreadLocal) {
+        parts.use(o)
+        out.*.kind = client.G_TLS
+        return
+    }
+    if ast.obj(o).*.isFunction {
+        gen.noteFunctionUsed(o)
+        const symbol = if d != 0 && ast.obj(d).*.isDefinition { ast.obj(d).*.symbol } else { gen.linkNameOf(o) }
+        out.*.kind = client.G_CODE
+        out.*.name = nameAt(symbol)
+        out.*.length = base.nameOf(symbol).length
+        return
+    }
+    parts.use(o)
+    if d != 0 && ast.obj(d).*.placed && !ast.obj(d).*.isWeak {
+        out.*.kind = client.G_DATA
+        out.*.data = ast.obj(d).*.dataOffset
+        out.*.loadable = gen.globalLoadable(given)
+        return
+    }
+    const name = gen.linkNameOf(o)
+    out.*.kind = client.G_CODE
+    out.*.name = nameAt(name)
+    out.*.length = base.nameOf(name).length
+}
+
+// The object's float constants and those of 16 bytes: per place of a
+// table by the bits and the length, the data part that holds them (+ 1).
+// A part that is another object's by now (parts.reset) is told by its
+// bytes.
+const FLOAT_PLACES: usize = 1024
+var floatParts: usize = 0 // (per run)
+
+fn floatConstant(bits: usize, high: usize, length: usize) -> usize {
+    if floatParts == 0 { floatParts = base.alloc(FLOAT_PLACES * 8) }
+    const slot = floatParts + ((bits ^ (bits >> 20) ^ (bits >> 41) ^ (high >> 7) ^ length) & (FLOAT_PLACES - 1)) * 8
+    const known = base.getWord(slot)
+    if known != 0 && known <= parts.data.count {
+        const part = parts.at(&parts.data, known - 1)
+        if part.*.object == 0 && part.*.length == length && part.*.section == relocatable.CONSTANT && part.*.bytes != 0 {
+            if base.getWord(part.*.bytes) == bits && (length != 16 || base.getWord(part.*.bytes + 8) == high) { return known - 1 }
+        }
+    }
+    const bytes = base.alloc(if length == 16 { 16 } else { 8 })
+    base.putWord(bytes, bits)
+    if length == 16 { base.putWord(bytes + 8, high) }
+    const made = parts.constant(length, length, bytes)
+    base.putWord(slot, made + 1)
+    return made
+}
+
+// Whether the bytes of a global are never written: a const object of this
+// unit's (not one another file's definition may stand for).
+fn asked(word: usize, out: *client.GlobalRef) -> void {
+    if level < 2 || word & 255 != irgen.EXT_GLOBAL { return }
+    const o = word >> 8
+    const known = ast.obj(o)
+    if known.*.isFunction || !known.*.isDefinition || known.*.isLocal || known.*.isThreadLocal || known.*.isTentative || known.*.isKept || known.*.initData == 0 { return }
+    if (known.*.isWeak && !standard.cpp) || types.at(known.*.ty).*.incomplete || !parts.isConstant(o) { return }
+    out.*.kind = client.G_DATA
+    out.*.constant = true
+    // (As parts.place lays it.)
+    out.*.alignment = @intCast(usize, if known.*.alignment < 1 { types.alignOf(known.*.ty) } else { known.*.alignment })
+}
 // The fast back end's own machine code (MLX_FX_BACKEND=x86) asks for the
 // text of an `external` here, at the encoder's position: the bytes
 // irgen.emitExternal writes for it, with the operands in rdi, rsi and
@@ -275,6 +475,10 @@ fn emitOpaque(context: *anyopaque, word: usize) -> void {
     } else if kind == irgen.EXT_BITOP {
         x86.move(x86.RAX, x86.RDI)
         irgen.emitBitop(@intCast(i64, payload & 255), @intCast(i64, payload >> 8))
+    } else if kind == irgen.EXT_ASM {
+        gen.genAsm(@intCast(i64, payload & 255))
+    } else if kind == irgen.EXT_ASM_FIXED {
+        gen.asmBytes(@intCast(usize, ast.node(payload).*.high), @intCast(usize, ast.node(payload).*.label), 0)
     }
     encoder.forgetEverything(enc)
 }
@@ -284,7 +488,9 @@ fn emitOpaque(context: *anyopaque, word: usize) -> void {
 fn opaqueBound(context: *anyopaque, word: usize) -> usize {
     const kind = word & 255
     if kind == irgen.EXT_MEMZERO { return 200 }
+    if kind == irgen.EXT_ASM { return 8 }
     if kind == irgen.EXT_MULHIGH || kind == irgen.EXT_BITOP { return 64 }
+    if kind == irgen.EXT_ASM_FIXED { return @intCast(usize, ast.node(word >> 8).*.label) + 1 }
     return 0
 }
 fn lineMarks(context: *anyopaque, marks: [*]const client.LineMark, count: usize) -> void {}
@@ -301,7 +507,7 @@ fn inlined(context: *anyopaque, sym_client: usize) -> void {
 // (With the inliner on, what the function's code calls is reached by it:
 // ir.mlx's noteCalls does the same on the LIR of a function whose code
 // the old back end makes.)
-fn called(context: *anyopaque, name: [*]const u8, length: usize) -> void {
+fn called(context: *anyopaque, name: [*]const u8, length: usize, sym_client: usize) -> void {
     if level < 2 { return }
     const o = calledObject(@intFromPtr(name))
     if o != 0 { gen.noteFunctionUsed(o) }
@@ -315,14 +521,26 @@ fn begin() -> void {
     config.check = check
     config.limit = limit
     config.fuel = fuel
+    config.plain = plain
     config.maxNodes = maxNodes
     config.stats = stats
+    config.constants = true
     config.inlineLimit = inlineLimit
     if inlineBase != 0 { config.inlineBase = inlineBase }
     if inlineHot != 0 { config.inlineHot = inlineHot }
     if inlineDeclared != 0 { config.inlineDeclared = inlineDeclared }
+    if inlineLoop != 0 { config.inlineLoop = inlineLoop }
+    if inlineRare != 0 { config.inlineRare = inlineRare }
+    if inlineAgain != 0 { config.inlineAgain = inlineAgain }
+    if inlineCopies != 0 { config.inlineCopies = inlineCopies }
+    if inlineCarried != 0 { config.inlineCarried = inlineCarried }
+    if inlineFolded != 0 { config.inlineFolded = inlineFolded - 1 }
+    if inlineGrowth != 0 { config.inlineGrowth = inlineGrowth }
     config.backend = if backendLir { client.BACKEND_LIR } else { client.BACKEND_X86 }
+    config.vectors = !backendLir
     config.allocator = if simpleAllocator { 1 } else { 0 }
+    config.knowsCallees = level >= 2
+    config.makesTables = level >= 2
     unsafe {
         config.only = @ptrFromInt([*]const u8, onlyPointer)
         config.dump = @ptrFromInt([*]const u8, dumpPointer)
@@ -361,6 +579,9 @@ fn begin() -> void {
     c.inlined = inlined
     c.called = called
     c.memzeroWord = memzeroWord
+    c.function = function
+    c.callee = callee
+    c.table = table
     fir.initSession(&session, heap.allocator(), config, c, driver.ST_COUNT)
     ready = true
 }
@@ -370,6 +591,34 @@ fn flush() -> void {
         base.say(base.bytes(@intFromPtr(session.log), session.logLength))
         session.logLength = 0
     }
+}
+
+// Whether no call of the function takes its body (noinline, a weak
+// symbol another file's may stand for).
+pub fn staysCall(o: usize) -> bool { return ast.obj(o).*.isNoinline || ast.obj(o).*.asks & ast.ASKS_CALL != 0 }
+
+// Whether the body says what a call of the function does: where every
+// function goes through the fast back end a noinline one's too, which is
+// not taken but read (whether it returns, what it does with an address);
+// never one another file's definition may stand for.
+pub fn knownBody(o: usize) -> bool {
+    return if whole() { ast.obj(o).*.asks & ast.ASKS_REPLACED == 0 } else { !staysCall(o) }
+}
+
+// Whether one expression of the unit names the function and nothing else
+// can: a static function, a member of an unnamed namespace, a lambda's
+// body (their names are the unit's own).
+pub fn namedOnce(o: usize) -> bool {
+    const f = ast.obj(o)
+    if f.*.namedTimes != 1 || f.*.isKept || f.*.isUsed || f.*.isVirtual || f.*.isConstructor || f.*.isDestructor { return false }
+    if f.*.isStatic { return true }
+    const text = base.nameOf(f.*.name)
+    var at: usize = 0
+    while at + 8 < text.length {
+        if text[at] == 95 && text[at + 1] == 95 && (base.same(text[at..at + 8], "__lambda") || (at >= 7 && base.same(text[at - 7..at + 3], "_GLOBAL__N"))) { return true }
+        at += 1
+    }
+    return false
 }
 
 fn fill(input: *client.FunctionInput, program: *lir.Lir, fn_obj: usize, frame: usize) -> void {
@@ -382,9 +631,9 @@ fn fill(input: *client.FunctionInput, program: *lir.Lir, fn_obj: usize, frame: u
     input.*.flags = 0
     input.*.frame = frame
     const f = ast.obj(fn_obj)
-    if f.*.isNoinline { input.*.flags |= client.IN_NOINLINE }
-    if f.*.isAlwaysInline { input.*.flags |= client.IN_ALWAYS }
-    if f.*.isInline { input.*.flags |= client.IN_INLINE_DECLARED }
+    if staysCall(fn_obj) { input.*.flags |= client.IN_NOINLINE } else if f.*.asks & ast.ASKS_INLINE != 0 { input.*.flags |= client.IN_ALWAYS }
+    if f.*.isInline && f.*.asks & ast.ASKS_NOTHING == 0 { input.*.flags |= client.IN_INLINE_DECLARED }
+    if namedOnce(fn_obj) { input.*.flags |= client.IN_ONCE }
     unsafe {
         input.*.symClients = @ptrFromInt([*]const usize, if symCount != 0 { symObjects } else { @intFromPtr(&ready) })
         input.*.hints = @ptrFromInt([*]const client.FrameHint, @intFromPtr(&ready))
@@ -421,6 +670,66 @@ pub fn compile(program: *lir.Lir, block_count: *usize, fn_obj: usize, frame: *us
     return !emitted
 }
 
+// Whether the fast back end makes the functions' code by itself with its
+// own inliner: then the front end's inliner (ir.mlx's inlineCall) stands
+// aside, but for the bodies the fast back end does not take.
+pub fn whole() -> bool { return level >= 2 && !backendLir }
+
+// A state of ours beside client.SUMMARY_*: the fast back end does not
+// take the function (an asm block, a type it does not have): the old
+// way, with the front end's own inliner. The back end hears "none".
+pub const REFUSED: u8 = 4
+
+// The function `fn_obj` whose LIR is `program`, once (driver.compileOnce,
+// `whole` only): its body kept for its callers with `keep`, and its
+// code. False: nothing was emitted, the old way makes it.
+pub fn compileOnce(program: *lir.Lir, fn_obj: usize, frame: usize, keep: bool) -> bool {
+    emitted = false
+    if !ready { begin() }
+    session.config.encoder = @intFromPtr(x86.enc())
+    var input: client.FunctionInput = undefined
+    fill(&input, program, fn_obj, frame)
+    var sum: client.Summary = undefined
+    const status = driver.compileOnce(&session, &input, keep, &sum)
+    flush()
+    if status == driver.FATAL { failed() }
+    fir.trim(&session)
+    if sum.body != 0 {
+        keepSum(fn_obj, &sum)
+    } else if stateOf(fn_obj) == client.SUMMARY_NONE {
+        setState(fn_obj, if status == driver.REFUSED { REFUSED } else { client.SUMMARY_OPAQUE })
+    }
+    emitted = status == driver.EMITTED
+    return emitted
+}
+
+// The code of the function `fn_obj` from its kept body (stateOf says
+// SUMMARY_BODY). False: as compileOnce.
+pub fn compileKept(fn_obj: usize) -> bool {
+    session.config.encoder = @intFromPtr(x86.enc())
+    const sum = sumAt(bodySums, bodySlot(bodyObjects, bodyCapacity, fn_obj))
+    const status = driver.compileKept(&session, sum.*.body)
+    flush()
+    if status == driver.FATAL { failed() }
+    fir.trim(&session)
+    // (Too large for any caller: the code was all it was kept for.)
+    if sum.*.size > KEEP_FOR_CALLERS && sum.*.flags & client.S_ALWAYS == 0 {
+        driver.forget(&session, sum.*.body)
+        setState(fn_obj, client.SUMMARY_OPAQUE)
+    }
+    emitted = status == driver.EMITTED
+    return emitted
+}
+
+// The largest body the inliner takes of a function not always_inline
+// (passes/inline.mlx's LIMIT_CAP and its bonuses are below it).
+const KEEP_FOR_CALLERS: u32 = 200
+
+fn keepSum(fn_obj: usize, sum: *const client.Summary) -> void {
+    setState(fn_obj, client.SUMMARY_BODY)
+    sumAt(bodySums, bodySlot(bodyObjects, bodyCapacity, fn_obj)).* = sum.*
+}
+
 // The function `fn_obj`, lowered to `program` only for this, as a body
 // for the inliner: kept, or none to be had (stateOf says which).
 pub fn summarize(program: *lir.Lir, fn_obj: usize, frame: usize) -> void {
@@ -433,11 +742,10 @@ pub fn summarize(program: *lir.Lir, fn_obj: usize, frame: usize) -> void {
     if status == driver.FATAL { failed() }
     fir.trim(&session)
     if status != driver.TAKEN {
-        setState(fn_obj, client.SUMMARY_OPAQUE)
+        setState(fn_obj, if status == driver.REFUSED { REFUSED } else { client.SUMMARY_OPAQUE })
         return
     }
-    setState(fn_obj, client.SUMMARY_BODY)
-    sumAt(bodySums, bodySlot(bodyObjects, bodyCapacity, fn_obj)).* = sum
+    keepSum(fn_obj, &sum)
 }
 
 // MLX_FX_STATS / MLX_CC_STATS: what was taken and what was refused.

@@ -1,0 +1,203 @@
+// How large a callee's body is with one site's constant arguments (design
+// 12, C21): what a branch on them leaves out does not count, nor what is
+// a constant itself. An estimate for the cost model only: nothing is
+// changed, and what it does not see through it counts.
+
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const summary = @import("../summary.mlx")
+const simplify = @import("./simplify.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+
+// What is known of a value.
+const UNKNOWN: u8 = 0
+const CONSTANT: u8 = 1
+// (The address of a local or of a symbol.)
+const NOT_NULL: u8 = 2
+
+// (A block nothing was seen to reach.)
+const NOWHERE: u32 = 0xFFFFFFFE
+
+const Walk = struct {
+    src: *ir.Func
+    known: [*]u8
+    bits: [*]u64
+    // The one successor each reached block goes on to: its index, NONE32
+    // for any of them, NOWHERE for a block not reached.
+    goes: [*]u32
+}
+
+fn words(s: *ir.Session, count: u32) -> [*]u32 {
+    var result: [*]u32 = undefined
+    unsafe { result = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, count) + 1) * 4, 4)) }
+    return result
+}
+
+// The k-th edge into b is one the walk came along.
+fn taken(w: *Walk, b: u32, k: u32) -> bool {
+    const from = w.*.goes[ir.predBlock(w.*.src, b, k)]
+    return from == NONE32 || from == ir.predIndex(w.*.src, b, k)
+}
+
+// The constant all the ways into b taken so far bring (a way back, of a
+// loop, brings what is not known yet).
+fn phi(w: *Walk, b: u32, id: u32) -> void {
+    const src = w.*.src
+    const n = &src.*.nodes[id]
+    var found = false
+    var value: u64 = 0
+    var k: u32 = 0
+    while k < src.*.blocks[b].predCount {
+        const back = src.*.blocks[ir.predBlock(src, b, k)].rpo >= src.*.blocks[b].rpo
+        if back || taken(w, b, k) {
+            const from = src.*.lists[n.*.aux + k]
+            if back || w.*.known[from] != CONSTANT || (found && w.*.bits[from] != value) { return }
+            found = true
+            value = w.*.bits[from]
+        }
+        k += 1
+    }
+    if !found { return }
+    w.*.known[id] = CONSTANT
+    w.*.bits[id] = value
+}
+
+fn node(w: *Walk, id: u32) -> void {
+    const n = &w.*.src.*.nodes[id]
+    const op = n.*.op
+    if op == ops.CONST {
+        if n.*.ty == ops.T_I64 {
+            w.*.known[id] = CONSTANT
+            w.*.bits[id] = ir.constBits(w.*.src, id)
+        }
+        return
+    }
+    if op == ops.OADDR || op == ops.GADDR {
+        w.*.known[id] = NOT_NULL
+        return
+    }
+    if op == ops.ICMP {
+        const a = w.*.known[n.*.a]
+        const b = w.*.known[n.*.b]
+        if a == CONSTANT && b == CONSTANT {
+            w.*.known[id] = CONSTANT
+            w.*.bits[id] = simplify.compare(n.*.flags, w.*.bits[n.*.a], w.*.bits[n.*.b])
+        } else if a == NOT_NULL && b == CONSTANT && w.*.bits[n.*.b] == 0 && (n.*.flags == ops.P_EQ || n.*.flags == ops.P_NE) {
+            w.*.known[id] = CONSTANT
+            w.*.bits[id] = if n.*.flags == ops.P_NE { 1 } else { 0 }
+        }
+        return
+    }
+    if op == ops.SELECT {
+        if w.*.known[n.*.a] != CONSTANT { return }
+        const from = if w.*.bits[n.*.a] != 0 { n.*.b } else { n.*.c }
+        w.*.known[id] = w.*.known[from]
+        w.*.bits[id] = w.*.bits[from]
+        return
+    }
+    const one = simplify.extensionBits(op) != 0 || op == ops.NEG || op == ops.NOT || op == ops.POPCNT
+    const two = op == ops.ADD || op == ops.SUB || op == ops.MUL || op == ops.AND || op == ops.OR || op == ops.XOR || op == ops.SHL || op == ops.SHR || op == ops.SAR || op == ops.UDIV || op == ops.UREM || op == ops.SDIV || op == ops.SREM
+    if !one && !two { return }
+    if w.*.known[n.*.a] != CONSTANT || (two && w.*.known[n.*.b] != CONSTANT) { return }
+    const right = if two { w.*.bits[n.*.b] } else { 0 }
+    if !simplify.foldable(op, w.*.bits[n.*.a], right) { return }
+    w.*.known[id] = CONSTANT
+    w.*.bits[id] = simplify.fold(op, w.*.bits[n.*.a], right)
+}
+
+// Where b goes on to: the index of its one successor when what decides
+// it is known.
+fn onward(w: *Walk, b: u32) -> u32 {
+    const src = w.*.src
+    const n = &src.*.nodes[src.*.blocks[b].last]
+    if n.*.op == ops.BRIF && w.*.known[n.*.a] == CONSTANT { return if w.*.bits[n.*.a] != 0 { 0 } else { 1 } }
+    if n.*.op == ops.BRIF && w.*.known[n.*.a] == NOT_NULL { return 0 }
+    if n.*.op == ops.SWITCH && w.*.known[n.*.a] == CONSTANT {
+        const count = @intCast(u64, src.*.lists[n.*.aux])
+        return if w.*.bits[n.*.a] < count { @intCast(u32, w.*.bits[n.*.a] & 0xFFFFFFFF) + 1 } else { 0 }
+    }
+    return NONE32
+}
+
+// The size (summary.size) that is left of `src`, a kept body, in the
+// place of the call `call` of f. One walk in the body's order.
+pub fn sizeAt(f: *ir.Func, call: u32, src: *ir.Func) -> u32 {
+    const s = f.*.session
+    const m = ir.mark(s)
+    var walk: Walk = undefined
+    const w = &walk
+    w.*.src = src
+    w.*.known = ir.alloc(s, @intCast(usize, src.*.nodeCount) + 1, 1)
+    unsafe { w.*.bits = @ptrCast([*]u64, ir.alloc(s, (@intCast(usize, src.*.nodeCount) + 1) * 8, 8)) }
+    w.*.goes = words(s, src.*.blockCount)
+    const order = words(s, src.*.blockCount)
+    var k: u32 = 0
+    while k < src.*.nodeCount {
+        w.*.known[k] = UNKNOWN
+        w.*.bits[k] = 0
+        k += 1
+    }
+    k = 0
+    while k < src.*.blockCount {
+        w.*.goes[k] = NOWHERE
+        order[k] = NONE32
+        k += 1
+    }
+    k = 0
+    while k < src.*.blockCount {
+        const place = src.*.blocks[k].rpo
+        if src.*.blocks[k].flags & ir.B_DEAD == 0 && place < src.*.blockCount { order[place] = k }
+        k += 1
+    }
+    // The arguments (inline.fits: by their class and number in it).
+    const record = &f.*.calls[f.*.nodes[call].aux]
+    var ints: u32 = 0
+    k = 0
+    while k < record.*.argCount {
+        const arg = ir.resolve(f, f.*.lists[record.*.args + k])
+        const from = &f.*.nodes[arg]
+        k += 1
+        if from.*.ty == ops.T_F32 || from.*.ty == ops.T_F64 { continue }
+        ints += 1
+        const what = if from.*.op == ops.CONST && from.*.ty == ops.T_I64 { CONSTANT } else if from.*.op == ops.OADDR || from.*.op == ops.GADDR { NOT_NULL } else { UNKNOWN }
+        if what == UNKNOWN { continue }
+        var p: u32 = 0
+        while p < src.*.paramCount {
+            const param = src.*.lists[src.*.params + p]
+            if src.*.nodes[param].flags != 2 && src.*.nodes[param].a == ints - 1 {
+                w.*.known[param] = what
+                if what == CONSTANT { w.*.bits[param] = ir.constBits(f, arg) }
+            }
+            p += 1
+        }
+    }
+    var total: u32 = 0
+    var r: u32 = 0
+    while r < src.*.blockCount && order[r] != NONE32 {
+        const b = order[r]
+        r += 1
+        var come = b == src.*.entry
+        k = 0
+        while k < src.*.blocks[b].predCount && !come {
+            come = taken(w, b, k)
+            k += 1
+        }
+        if !come { continue }
+        var at = src.*.blocks[b].first
+        while at != NONE32 {
+            const op = src.*.nodes[at].op
+            if op == ops.PHI { phi(w, b, at) } else if op != ops.PARAM { node(w, at) }
+            if w.*.known[at] != CONSTANT {
+                total += summary.weight(op)
+                if op == ops.CALL { total += summary.callWeight(src, at) }
+            }
+            at = src.*.nodes[at].next
+        }
+        w.*.goes[b] = onward(w, b)
+        // (A branch that is decided goes.)
+        if w.*.goes[b] != NONE32 { total -= summary.weight(src.*.nodes[src.*.blocks[b].last].op) }
+    }
+    ir.release(s, m)
+    return total
+}

@@ -1,0 +1,148 @@
+// limits: a value beyond the ends of its type is the exception.
+//
+// `x > INT_MAX ? INT_MAX : x < INT_MIN ? INT_MIN : (int)x`, x of 64
+// bits, is how a sum that must not wrap around is written (a browser's
+// layout unit, a sample of sound). ifconv makes selects of it, as of any
+// small choice, and a select waits for both values and for the compare:
+// in a chain of such sums each costs three more turns of the processor
+// than the addition does. The compare is as good as never true, so as a
+// branch it costs nothing on the way through.
+//
+//     A: ...; s = select c, limit, x; ...
+//  =>
+//     A: ...; brif c, R, B        (hinted: R is seldom)
+//     R: br B
+//     B: s = phi [R: limit] [A: x]; ...
+//
+// Only for a signed compare with an end of the 32-bit numbers (or the
+// number beside it), nobody else asking for c, and only where the way
+// beyond brings a constant. It runs late: what two selects have in
+// common gvn has found, and no pass behind it makes selects again.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const uses = @import("../uses.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+const HIGHEST: u64 = 0x7FFFFFFF
+const LOWEST: u64 = 0xFFFFFFFF80000000
+
+// Which way of the compare is beyond an end: 1 the one it holds on, 2
+// the other one, 0 neither.
+fn beyond(f: *ir.Func, compare: u32) -> u32 {
+    const n = &f.*.nodes[compare]
+    if n.*.op != ops.ICMP { return 0 }
+    const b = ir.resolve(f, n.*.b)
+    if f.*.nodes[b].op != ops.CONST { return 0 }
+    const limit = ir.constBits(f, b)
+    const p = n.*.flags
+    if limit == HIGHEST || limit == HIGHEST + 1 {
+        if p == ops.P_GT || p == ops.P_GE { return 1 }
+        return if p == ops.P_LT || p == ops.P_LE { 2 } else { 0 }
+    }
+    if limit == LOWEST || limit == LOWEST - 1 {
+        if p == ops.P_LT || p == ops.P_LE { return 1 }
+        return if p == ops.P_GT || p == ops.P_GE { 2 } else { 0 }
+    }
+    return 0
+}
+
+// What stands in block b from node `id` on, in a new block that takes b's
+// edges out (the new block; b ends with nothing).
+fn behind(f: *ir.Func, b: u32, id: u32) -> u32 {
+    const rest = ir.newBlock(f)
+    const to = &f.*.blocks[rest]
+    const from = &f.*.blocks[b]
+    to.*.freq = from.*.freq
+    to.*.depth = from.*.depth
+    to.*.loop = from.*.loop
+    const last = f.*.nodes[id].prev
+    to.*.first = id
+    to.*.last = from.*.last
+    from.*.last = last
+    if last == NONE32 { from.*.first = NONE32 } else { f.*.nodes[last].next = NONE32 }
+    f.*.nodes[id].prev = NONE32
+    var at = id
+    while at != NONE32 {
+        f.*.nodes[at].block = rest
+        at = f.*.nodes[at].next
+    }
+    const ways = ir.succCount(f, rest)
+    var k: u32 = 0
+    while k < ways {
+        const target = ir.succ(f, rest, k)
+        f.*.edges[f.*.blocks[target].preds + ir.findPred(f, target, b, k) * 2] = rest
+        k += 1
+    }
+    f.*.valid = 0
+    return rest
+}
+
+// The select as a branch. The block behind it.
+fn part(f: *ir.Func, b: u32, id: u32, compare: u32, way: u32) -> u32 {
+    const n = f.*.nodes[id]
+    // (The branch reads the compare's flags where it stands before it.)
+    ir.unlink(f, compare)
+    ir.insert(f, b, id, compare)
+    const saved_source = f.*.currentSource
+    f.*.currentSource = f.*.sources[id]
+    const rest = behind(f, b, id)
+    const seldom = ir.newBlock(f)
+    const s = &f.*.blocks[seldom]
+    s.*.depth = f.*.blocks[b].depth
+    s.*.loop = f.*.blocks[b].loop
+    s.*.freq = f.*.blocks[b].freq / 16
+    const jump = ir.add(f, seldom, NONE32, ops.BR, ops.T_NONE, rest, NONE32, NONE32)
+    const branch = ir.add(f, b, NONE32, ops.BRIF, ops.T_NONE, compare, if way == 1 { seldom } else { rest }, if way == 1 { rest } else { seldom })
+    f.*.nodes[branch].flags = if way == 1 { ops.H_UNLIKELY } else { ops.H_LIKELY }
+    const into = ir.addPred(f, seldom, b, if way == 1 { 0 } else { 1 })
+    const usual = ir.addPred(f, rest, b, if way == 1 { 1 } else { 0 })
+    const other = ir.addPred(f, rest, seldom, 0)
+    const phi = ir.addPhi(f, rest, n.ty)
+    ir.setPhiArg(f, phi, usual, ir.resolve(f, if way == 1 { n.c } else { n.b }))
+    ir.setPhiArg(f, phi, other, ir.resolve(f, if way == 1 { n.b } else { n.c }))
+    f.*.currentSource = saved_source
+    ir.forward(f, id, phi)
+    f.*.valid = 0
+    return rest
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    var changes: u32 = 0
+    const session = f.*.session
+    const known = f.*.nodeCount
+    const blocks = f.*.blockCount
+    var u: *uses.Uses = undefined
+    var counted = false
+    var b: u32 = 0
+    while b < blocks {
+        var into = b
+        var at = f.*.blocks[b].first
+        if f.*.blocks[b].flags & (ir.B_DEAD | ir.B_COLD) != 0 { at = NONE32 }
+        while at != NONE32 {
+            const next = f.*.nodes[at].next
+            const n = &f.*.nodes[at]
+            if n.*.op == ops.SELECT && n.*.ty == ops.T_I64 && at < known {
+                const compare = ir.resolve(f, n.*.a)
+                const way = beyond(f, compare)
+                const limit = ir.resolve(f, if way == 1 { n.*.b } else { n.*.c })
+                if way != 0 && f.*.nodes[limit].op == ops.CONST {
+                    if !counted { u = uses.build(f) }
+                    counted = true
+                    if uses.count(u, compare) == 1 {
+                        if session.*.fuel == 0 {
+                            if changes != 0 { ir.sweep(f) }
+                            return changes
+                        }
+                        session.*.fuel -= 1
+                        into = part(f, into, at, compare, way)
+                        changes += 1
+                    }
+                }
+            }
+            at = next
+        }
+        b += 1
+    }
+    if changes != 0 { ir.sweep(f) }
+    return changes
+}

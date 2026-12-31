@@ -51,9 +51,11 @@
 // `apart(a, b)`: the two nodes surely do not depend on each other
 // through memory: neither can change what the other reads or writes.
 // True when their classes differ; in one class when both addresses
-// come from the same root with the same varying part (or none) and
-// their constant byte ranges are disjoint; for two different frame
-// objects when both accesses lie inside their objects; and, with
+// come from the same root with the same varying part (or none, or
+// several added by one and the same node) and their constant byte
+// ranges are disjoint; for two different frame
+// objects when both accesses lie inside their objects; for an object of
+// the frame and an address that came in as a parameter; and, with
 // Config.distinctObjectsApart, for any two different objects or
 // globals (C says an address computed from one object never reaches
 // another). A node that is no single access (a call, a fence) is apart
@@ -71,6 +73,8 @@ pub const K_GLOBAL: u8 = 2
 
 // Place.index: more than one varying addend.
 pub const MANY: u32 = 0xFFFFFFFE
+// Place.scale of the mark of an object's life.
+const LIFE: u8 = 255
 
 pub const Place = struct {
     kind: u8
@@ -85,6 +89,11 @@ pub const Place = struct {
     // The varying part: NONE32 none, MANY several, else the one value
     // added (the access's index, or the right operand of an add).
     index: u32
+    // The add nearest to the access that has a varying part (NONE32:
+    // none), and the access's own index when its address varies too: two
+    // places with several varying parts are compared from there on.
+    stem: u32
+    beside: u32
 }
 
 // Whether the place's offset is known whole (no varying part).
@@ -98,6 +107,8 @@ pub fn rootOf(f: *ir.Func, value: u32, out: *Place) -> void {
     var steps: u32 = 0
     out.*.scale = 0
     out.*.bytes = 0
+    out.*.stem = NONE32
+    out.*.beside = NONE32
     while true {
         const n = &f.*.nodes[at]
         if n.*.op == ops.OADDR {
@@ -117,10 +128,9 @@ pub fn rootOf(f: *ir.Func, value: u32, out: *Place) -> void {
             if f.*.nodes[right].op == ops.CONST && f.*.nodes[right].ty == ops.T_I64 {
                 const c = @bitCast(i64, ir.constBits(f, right))
                 if n.*.op == ops.ADD { offset = offset +% c } else { offset = offset -% c }
-            } else if index == NONE32 && n.*.op == ops.ADD {
-                index = right
             } else {
-                index = MANY
+                if out.*.stem == NONE32 { out.*.stem = at }
+                index = if index == NONE32 && n.*.op == ops.ADD { right } else { MANY }
             }
             at = ir.resolve(f, n.*.a)
             steps += 1
@@ -160,9 +170,21 @@ pub fn placeOf(f: *ir.Func, node: u32, source: bool, out: *Place) -> bool {
             out.*.scale = m.*.scale
         } else {
             out.*.index = MANY
+            out.*.beside = ir.resolve(f, n.*.b)
+            out.*.scale = m.*.scale
         }
     }
     return true
+}
+
+// Whether the two places are one address but for their constant parts:
+// the same root and varying part, or, where several things vary, the
+// same add (of the same index beside it).
+pub fn oneBase(p: *const Place, q: *const Place) -> bool {
+    if p.*.kind != q.*.kind || p.*.root != q.*.root || p.*.index != q.*.index { return false }
+    if p.*.index == NONE32 { return true }
+    if p.*.scale != q.*.scale { return false }
+    return p.*.index != MANY || (p.*.stem != NONE32 && p.*.stem == q.*.stem && p.*.beside == q.*.beside)
 }
 
 fn classOfPlace(f: *ir.Func, p: *const Place) -> u32 {
@@ -177,7 +199,7 @@ fn classOfPlace(f: *ir.Func, p: *const Place) -> u32 {
             var view: [*]u8 = undefined
             unsafe { view = @ptrCast([*]u8, &byte) }
             const c = &f.*.session.*.client
-            if c.*.constantBytes(c.*.context, sym.*.client, 0, 1, view) { return ir.CLS_CONST }
+            if c.*.constantBytes(c.*.context, sym.*.client, 0, 0, view) { return ir.CLS_CONST }
         }
     }
     return ir.CLS_WORLD
@@ -227,6 +249,9 @@ pub fn mayWrite(f: *ir.Func, writer: u32, cls: u32) -> bool {
     if op == ops.OPAQUE { return n.*.flags & ops.OPQ_PURE == 0 }
     // (C13: an acquire load is a point nothing of the world is carried over.)
     if op == ops.ALOAD { return (f.*.mems[n.*.aux].flags >> ir.M_ORDER_SHIFT) > 1 }
+    // (Nor over a look at the clock: who looks again and again waits for
+    // something, and who looks twice measures what is between.)
+    if op == ops.MREAD { return n.*.a == ops.MR_CYCLES }
     return ops.effects(ir.infoOf(f, writer)) & ops.E_WRITE != 0
 }
 
@@ -250,21 +275,44 @@ inline fn disjoint(p: *const Place, q: *const Place) -> bool {
 }
 
 // The access surely stays inside its frame object.
-fn inside(f: *ir.Func, p: *const Place) -> bool {
-    if p.*.kind != K_OBJECT || p.*.index != NONE32 || p.*.bytes == 0 { return false }
+pub fn inside(f: *ir.Func, p: *const Place) -> bool {
+    if p.*.kind != K_OBJECT { return false }
     const o = &f.*.objects[p.*.root]
     if o.*.flags & ir.O_INCOMING != 0 { return false }
+    if p.*.scale == LIFE { return true }
+    if p.*.index != NONE32 || p.*.bytes == 0 { return false }
     return p.*.offset >= 0 && p.*.offset +% @bitCast(i64, p.*.bytes) <= @intCast(i64, o.*.bytes)
+}
+
+// The place starts from a parameter, and what varies in it is a number
+// (an index, a word made smaller), no other address.
+fn given(f: *ir.Func, p: *const Place) -> bool {
+    if p.*.kind != K_VALUE || f.*.nodes[p.*.root].op != ops.PARAM || p.*.index == MANY { return false }
+    if p.*.index == NONE32 || p.*.scale != 0 { return true }
+    const op = f.*.nodes[p.*.index].op
+    return op == ops.ZEXT32 || op == ops.SEXT32 || op == ops.ZEXT16 || op == ops.ZEXT8 || op == ops.SHL || op == ops.MUL
+}
+
+// An object of this activation's own frame: no address that came in
+// with the parameters is one of its.
+fn own(f: *ir.Func, p: *const Place) -> bool {
+    if p.*.kind != K_OBJECT || f.*.objects[p.*.root].flags & ir.O_INCOMING != 0 { return false }
+    return inside(f, p) || f.*.session.*.config.distinctObjectsApart
+}
+
+// One of the two places is reached from a parameter, the other is in
+// this activation's frame: whatever their sizes are, they are apart.
+pub fn strangers(f: *ir.Func, p: *const Place, q: *const Place) -> bool {
+    return (given(f, p) && own(f, q)) || (given(f, q) && own(f, p))
 }
 
 fn placesApart(f: *ir.Func, p: *const Place, q: *const Place) -> bool {
     if classOfPlace(f, p) != classOfPlace(f, q) { return true }
     if p.*.kind == q.*.kind && p.*.root == q.*.root {
         // One root: the same varying part (or none), disjoint constants.
-        if p.*.index == MANY || p.*.index != q.*.index { return false }
-        if p.*.index != NONE32 && p.*.scale != q.*.scale { return false }
-        return disjoint(p, q)
+        return oneBase(p, q) && disjoint(p, q)
     }
+    if strangers(f, p, q) { return true }
     if p.*.kind == K_VALUE || q.*.kind == K_VALUE { return false }
     // Two different objects, two different globals, one of each.
     if p.*.kind == K_OBJECT && q.*.kind == K_OBJECT {
@@ -281,14 +329,16 @@ fn placesApart(f: *ir.Func, p: *const Place, q: *const Place) -> bool {
     return f.*.session.*.config.distinctObjectsApart
 }
 
-// objlive/objdead as a place: the whole object, wherever.
+// objlive/objdead as a place: the whole object and nothing outside it.
 fn lifePlace(f: *ir.Func, node: u32, out: *Place) -> void {
     out.*.kind = K_OBJECT
-    out.*.scale = 0
+    out.*.scale = LIFE
     out.*.root = f.*.nodes[node].a
     out.*.offset = 0
     out.*.bytes = 0
     out.*.index = MANY
+    out.*.stem = NONE32
+    out.*.beside = NONE32
 }
 
 // Whether the nodes a and b surely do not depend on each other through
@@ -352,12 +402,12 @@ pub fn apart(f: *ir.Func, a: u32, b: u32) -> bool {
 // --- which objects escape ---
 
 const NOT_YET: u32 = 0
-const NO_OBJECT: u32 = 1
+pub const NO_OBJECT: u32 = 1
 
 // The object the value is an address of (by its own arithmetic: the
 // left operands of adds and subs down to an oaddr), kept per node in
 // `roots` as object + 2 (1: none).
-fn objectOf(f: *ir.Func, roots: [*]u32, value: u32) -> u32 {
+pub fn objectOf(f: *ir.Func, roots: [*]u32, value: u32) -> u32 {
     var at = value
     while roots[at] == NOT_YET {
         const n = &f.*.nodes[at]

@@ -1,0 +1,156 @@
+// chances: how likely each way of a branch is, from what the program
+// looks like (Ball and Larus, "Branch Prediction for Free"; Wu and
+// Larus, "Static Branch Frequency and Program Profile Analysis"). What
+// the source says itself (H_LIKELY, H_UNLIKELY) goes before it, and a
+// profile would; neither changes what a program does.
+//
+// Each sign that is there says how often its way is taken, in 256ths
+// (the figures are those other compilers measured over large programs),
+// and all of them are joined as if they were independent (`joined`):
+//
+//   - a loop goes on (228 of 256), and is entered (187);
+//   - a pointer is one: x == 0 is seldom so (77) when the other way
+//     reads or writes at x;
+//   - two values are different, x == c is seldom so (87; floats 26), nor
+//     is x one of a few constants (a bit of a mask);
+//   - a number is not below 0 (151);
+//   - the way that ends the function at once is the exception (87);
+//   - and so is the one that calls (85).
+const ir = @import("./ir.mlx")
+const ops = @import("./ops.mlx")
+const client = @import("./client.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+// Of a block so many nodes are looked at.
+const LOOK: u32 = 16
+const EVEN: u32 = 128
+const GOES_ON: u32 = 228
+const ENTERED: u32 = 187
+const NO_POINTER: u32 = 77
+const EQUAL: u32 = 87
+const EQUAL_FLOATS: u32 = 26
+const NEGATIVE: u32 = 105
+const ENDS: u32 = 87
+const CALLS: u32 = 85
+
+// Two signs for the same way.
+fn joined(p: u32, q: u32) -> u32 {
+    const yes = p * q
+    const no = (256 - p) * (256 - q)
+    const both = yes * 256 / (yes + no)
+    return if both < 8 { 8 } else if both > 248 { 248 } else { both }
+}
+
+// The same sign on one of two ways: nothing when both have it.
+fn weigh(p: u32, first: bool, second: bool, chance_of: u32) -> u32 {
+    if first == second { return p }
+    return joined(p, if first { chance_of } else { 256 - chance_of })
+}
+
+// Whether the block (b has a way to it) reads or writes at `value`.
+fn accesses(f: *ir.Func, b: u32, value: u32) -> bool {
+    var at = f.*.blocks[b].first
+    var steps: u32 = 0
+    while at != NONE32 && steps < LOOK {
+        const n = &f.*.nodes[at]
+        if ops.auxKind(ir.opInfo(f, n.*.op)) == ops.AUX_MEM && ir.resolve(f, n.*.a) == value { return true }
+        at = n.*.next
+        steps += 1
+    }
+    return false
+}
+
+// Whether the function is at its end there: a return, and before it no
+// more than a phi or a constant.
+fn ends(f: *ir.Func, b: u32) -> bool {
+    var block = b
+    var blocks: u32 = 0
+    while blocks < 3 {
+        var at = f.*.blocks[block].first
+        var steps: u32 = 0
+        var to = NONE32
+        while at != NONE32 {
+            const n = &f.*.nodes[at]
+            if n.*.op == ops.RET { return true }
+            if n.*.op == ops.BR {
+                to = n.*.a
+            } else if n.*.op != ops.PHI && n.*.op != ops.CONST && n.*.op != ops.OBJDEAD {
+                return false
+            }
+            at = n.*.next
+            steps += 1
+            if steps > LOOK { return false }
+        }
+        if to == NONE32 { return false }
+        block = to
+        blocks += 1
+    }
+    return false
+}
+
+// Whether the block, which only this branch leads to, calls.
+fn calls(f: *ir.Func, b: u32) -> bool {
+    if f.*.blocks[b].predCount != 1 { return false }
+    var at = f.*.blocks[b].first
+    var steps: u32 = 0
+    while at != NONE32 && steps < LOOK {
+        if f.*.nodes[at].op == ops.CALL { return true }
+        at = f.*.nodes[at].next
+        steps += 1
+    }
+    return false
+}
+
+// Whether the way goes into a loop that `depth` is outside of.
+fn enters(f: *ir.Func, to: u32, depth: u32) -> bool {
+    if @intCast(u32, f.*.blocks[to].depth) > depth { return true }
+    const last = f.*.blocks[to].last
+    return f.*.blocks[to].predCount == 1 && last != NONE32 && f.*.nodes[last].op == ops.BR && @intCast(u32, f.*.blocks[f.*.nodes[last].a].depth) > depth
+}
+
+// What the condition says of the way it holds on.
+fn asked(f: *ir.Func, condition: u32, yes: u32, no: u32) -> u32 {
+    const n = &f.*.nodes[condition]
+    if n.*.op == ops.FCMP {
+        if n.*.flags == ops.P_EQ { return EQUAL_FLOATS }
+        return if n.*.flags == ops.P_NE { 256 - EQUAL_FLOATS } else { EVEN }
+    }
+    if n.*.op == ops.AND {
+        // (One of a few constants, by a bit of a mask the value chooses.)
+        const first = &f.*.nodes[ir.resolve(f, n.*.a)]
+        const second = &f.*.nodes[ir.resolve(f, n.*.b)]
+        if first.*.op == ops.ICMP && second.*.op == ops.AND && f.*.nodes[ir.resolve(f, second.*.a)].op == ops.SHR { return EQUAL }
+    }
+    if n.*.op != ops.ICMP {
+        // (The value itself: whether it is not 0.)
+        return if accesses(f, yes, condition) { 256 - NO_POINTER } else { EVEN }
+    }
+    const a = ir.resolve(f, n.*.a)
+    const b = ir.resolve(f, n.*.b)
+    const zero = f.*.nodes[b].op == ops.CONST && ir.constBits(f, b) == 0
+    if n.*.flags == ops.P_EQ || n.*.flags == ops.P_NE {
+        var equal = EQUAL
+        if zero { equal = if accesses(f, if n.*.flags == ops.P_EQ { no } else { yes }, a) { NO_POINTER } else { EVEN } }
+        return if n.*.flags == ops.P_EQ { equal } else { 256 - equal }
+    }
+    if !zero { return EVEN }
+    if n.*.flags == ops.P_LT || n.*.flags == ops.P_LE { return NEGATIVE }
+    return if n.*.flags == ops.P_GT || n.*.flags == ops.P_GE { 256 - NEGATIVE } else { EVEN }
+}
+
+// The chance, in 256ths, that the branch (BRIF) at the end of b goes the
+// first of its ways; the blocks' loop depths are there.
+pub fn chance(f: *ir.Func, b: u32) -> u32 {
+    const t = &f.*.nodes[f.*.blocks[b].last]
+    if t.*.flags & ops.H_LIKELY != 0 { return 240 }
+    if t.*.flags & ops.H_UNLIKELY != 0 { return 16 }
+    const yes = t.*.b
+    const no = t.*.c
+    if yes == no || f.*.session.*.config.plain & client.PLAIN_CHANCES != 0 { return EVEN }
+    var p = joined(EVEN, asked(f, ir.resolve(f, t.*.a), yes, no))
+    const depth = @intCast(u32, f.*.blocks[b].depth)
+    p = weigh(p, @intCast(u32, f.*.blocks[yes].depth) < depth, @intCast(u32, f.*.blocks[no].depth) < depth, 256 - GOES_ON)
+    p = weigh(p, enters(f, yes, depth), enters(f, no, depth), ENTERED)
+    p = weigh(p, ends(f, yes), ends(f, no), ENDS)
+    return weigh(p, calls(f, yes), calls(f, no), CALLS)
+}

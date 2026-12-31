@@ -1,0 +1,526 @@
+// floats: the smaller and the greater of two floats, and floats that
+// went through a register of integers.
+//
+// 1. `bitcast` to a float of a word whose low bits are a float's:
+//        v = bitcast (sext32 (bitcast x))      =>  x
+//    (a vector type without the processor's vectors keeps its lanes in
+//    an array of words).
+// 2. A choice between two floats by their own compare:
+//        a < b ? a : b    =>  fmin a, b        a > b ? a : b  =>  fmax a, b
+//        a < b ? b : a    =>  fmax b, a        a > b ? b : a  =>  fmin b, a
+//    fmin a, b is `a < b ? a : b` exactly (minss): b when one of them is
+//    no number, b when both are zeros. `<=` and `>=` differ from it for
+//    zeros and stay.
+//    The choice may stand as
+//      a select of two words that are the floats' bits,
+//      a phi behind a branch on the compare,
+//      `x and m or y and not m` with m = the compare ? -1 : 0,
+//      a load through the address of the smaller one (std::min gives a
+//      reference), when both were loaded from there and nothing wrote
+//      since.
+//
+// 3. A phi of words that are floats' bits (a local float in a place of
+//    eight bytes, a float kept in a union) that is read as a float
+//    becomes a phi of floats, with the phis it goes through.
+//
+// 4. A constant's bits taken as a float are a float constant, and
+//    arithmetic on constants (`1 / 255.0f`, an integer constant as a
+//    float) is the constant it gives, rounded to nearest as g++ does
+//    without -frounding-math. What the processor would flag stays: a
+//    division by zero, anything that is no number, too great or too
+//    small for a normal one.
+//
+// Only in functions that go to the machine directly (Config.vectors):
+// the old back end's LIR has no such operation.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const alias = @import("../alias.mlx")
+const vector = @import("./vector.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+const STEPS: u32 = 300
+
+const Choice = struct {
+    cond: u32
+    yes: u32
+    no: u32
+}
+
+// Whether block p is a way from the branch at the end of block a to the
+// block j and nothing else: a itself, or a block with one way in.
+fn cameFrom(f: *ir.Func, j: u32, k: u32, a: *u32, which: *u32) -> bool {
+    const p = ir.predBlock(f, j, k)
+    const t = f.*.blocks[p].last
+    if t == NONE32 { return false }
+    if f.*.nodes[t].op == ops.BRIF {
+        a.* = p
+        // (Which way: the edge's index in p.)
+        which.* = if f.*.nodes[t].b == j { 0 } else { 1 }
+        return f.*.nodes[t].b != f.*.nodes[t].c
+    }
+    if f.*.nodes[t].op != ops.BR || f.*.blocks[p].predCount != 1 { return false }
+    const above = ir.predBlock(f, p, 0)
+    const branch = f.*.blocks[above].last
+    if branch == NONE32 || f.*.nodes[branch].op != ops.BRIF || f.*.nodes[branch].b == f.*.nodes[branch].c { return false }
+    a.* = above
+    which.* = if f.*.nodes[branch].b == p { 0 } else { 1 }
+    return true
+}
+
+// The node as a choice by a condition: a select, or a phi where the two
+// ways of one branch meet.
+fn choice(f: *ir.Func, id: u32, out: *Choice) -> bool {
+    const n = &f.*.nodes[id]
+    if n.*.op == ops.SELECT {
+        out.*.cond = ir.resolve(f, n.*.a)
+        out.*.yes = ir.resolve(f, n.*.b)
+        out.*.no = ir.resolve(f, n.*.c)
+        return true
+    }
+    if n.*.op != ops.PHI || f.*.blocks[n.*.block].predCount != 2 { return false }
+    var a: u32 = NONE32
+    var b: u32 = NONE32
+    var way_a: u32 = 0
+    var way_b: u32 = 0
+    if !cameFrom(f, n.*.block, 0, &a, &way_a) || !cameFrom(f, n.*.block, 1, &b, &way_b) || a != b || way_a == way_b { return false }
+    out.*.cond = ir.resolve(f, f.*.nodes[f.*.blocks[a].last].a)
+    out.*.yes = ir.resolve(f, ir.phiArg(f, id, if way_a == 0 { 0 } else { 1 }))
+    out.*.no = ir.resolve(f, ir.phiArg(f, id, if way_a == 0 { 1 } else { 0 }))
+    return true
+}
+
+// The value as a choice between all ones and zeros in its low `width`
+// bytes: the condition; *turned: ones when it does not hold.
+fn mask(f: *ir.Func, value: u32, width: u32, turned: *bool) -> u32 {
+    var id = value
+    turned.* = false
+    var steps: u32 = 0
+    while f.*.nodes[id].op == ops.NOT && steps < 4 {
+        turned.* = !turned.*
+        id = ir.resolve(f, f.*.nodes[id].a)
+        steps += 1
+    }
+    var c: Choice = undefined
+    if f.*.nodes[id].ty != ops.T_I64 || !choice(f, id, &c) { return NONE32 }
+    if f.*.nodes[c.yes].op != ops.CONST || f.*.nodes[c.no].op != ops.CONST { return NONE32 }
+    const all = vector.maskOf(width)
+    const yes = ir.constBits(f, c.yes) & all
+    const no = ir.constBits(f, c.no) & all
+    if yes == all && no == 0 { return c.cond }
+    if yes == 0 && no == all {
+        turned.* = !turned.*
+        return c.cond
+    }
+    return NONE32
+}
+
+// `(x and m) or (y and not m)` as a choice.
+fn masked(f: *ir.Func, id: u32, width: u32, out: *Choice) -> bool {
+    const n = &f.*.nodes[id]
+    if n.*.op != ops.OR || n.*.ty != ops.T_I64 { return false }
+    const one = &f.*.nodes[ir.resolve(f, n.*.a)]
+    const other = &f.*.nodes[ir.resolve(f, n.*.b)]
+    if one.*.op != ops.AND || other.*.op != ops.AND { return false }
+    var turned = false
+    var turned_too = false
+    var x = ir.resolve(f, one.*.a)
+    var by = mask(f, ir.resolve(f, one.*.b), width, &turned)
+    if by == NONE32 {
+        x = ir.resolve(f, one.*.b)
+        by = mask(f, ir.resolve(f, one.*.a), width, &turned)
+    }
+    if by == NONE32 { return false }
+    var y = ir.resolve(f, other.*.a)
+    var by_too = mask(f, ir.resolve(f, other.*.b), width, &turned_too)
+    if by_too == NONE32 {
+        y = ir.resolve(f, other.*.b)
+        by_too = mask(f, ir.resolve(f, other.*.a), width, &turned_too)
+    }
+    if by_too != by || turned == turned_too { return false }
+    out.*.cond = by
+    out.*.yes = if turned { y } else { x }
+    out.*.no = if turned { x } else { y }
+    return true
+}
+
+// The float the value is the bits of (the value itself when it is one).
+fn floatIn(f: *ir.Func, value: u32, ty: u8) -> u32 {
+    if f.*.nodes[value].ty == ty { return value }
+    return vector.wholeFloat(f, value, ty)
+}
+
+// The choice between the floats x and y as one operation before the
+// node, or NONE32.
+fn smaller(f: *ir.Func, cond: u32, x: u32, y: u32, ty: u8, before: u32) -> u32 {
+    const c = &f.*.nodes[cond]
+    if x == NONE32 || y == NONE32 || c.*.op != ops.FCMP || (c.*.flags != ops.P_LT && c.*.flags != ops.P_GT) { return NONE32 }
+    const a = ir.resolve(f, c.*.a)
+    const b = ir.resolve(f, c.*.b)
+    if f.*.nodes[a].ty != ty || a == b { return NONE32 }
+    const less = c.*.flags == ops.P_LT
+    if x == a && y == b { return ir.add(f, f.*.nodes[before].block, before, if less { ops.FMIN } else { ops.FMAX }, ty, a, b, NONE32) }
+    if x == b && y == a { return ir.add(f, f.*.nodes[before].block, before, if less { ops.FMAX } else { ops.FMIN }, ty, b, a, NONE32) }
+    return NONE32
+}
+
+fn writes(f: *ir.Func, id: u32, load: u32) -> bool { return alias.mayWrite(f, id, alias.classOf(f, load)) && !alias.apart(f, id, load) }
+
+// Whether no node of the block writes what the load reads.
+fn keeps(f: *ir.Func, b: u32, load: u32) -> bool {
+    var id = f.*.blocks[b].first
+    var steps: u32 = 0
+    while id != NONE32 {
+        steps += 1
+        if steps > STEPS || writes(f, id, load) { return false }
+        id = f.*.nodes[id].next
+    }
+    return true
+}
+
+// Whether nothing between the load `first` and the node `at` can have
+// written what it read: up from `at` through blocks with one way in and
+// through the two arms of one branch.
+fn unchanged(f: *ir.Func, first: u32, at: u32) -> bool {
+    var b = f.*.nodes[at].block
+    var id = f.*.nodes[at].prev
+    var steps: u32 = 0
+    while steps < STEPS {
+        steps += 1
+        if id == NONE32 {
+            if b == f.*.entry { return false }
+            if f.*.blocks[b].predCount == 1 {
+                b = ir.predBlock(f, b, 0)
+            } else if f.*.blocks[b].predCount == 2 {
+                // (Two ways from one branch that write nothing of it.)
+                var one: u32 = NONE32
+                var other: u32 = NONE32
+                var way: u32 = 0
+                if !cameFrom(f, b, 0, &one, &way) || !cameFrom(f, b, 1, &other, &way) || one != other { return false }
+                if ir.predBlock(f, b, 0) != one && !keeps(f, ir.predBlock(f, b, 0), first) { return false }
+                if ir.predBlock(f, b, 1) != one && !keeps(f, ir.predBlock(f, b, 1), first) { return false }
+                b = one
+            } else {
+                return false
+            }
+            id = f.*.blocks[b].last
+            if id == NONE32 { return false }
+        }
+        if id == first { return true }
+        if writes(f, id, first) { return false }
+        id = f.*.nodes[id].prev
+    }
+    return false
+}
+
+// Whether the float is a load of what the load `like` would read
+// through the address `base`.
+fn loadedFrom(f: *ir.Func, value: u32, like: u32, base: u32) -> bool {
+    const n = &f.*.nodes[value]
+    const m = &f.*.nodes[like]
+    if n.*.op != ops.LOAD || n.*.ty != m.*.ty { return false }
+    const of = &f.*.mems[n.*.aux]
+    const as = &f.*.mems[m.*.aux]
+    if of.*.flags >> ir.M_ORDER_SHIFT != 0 || of.*.bytes != as.*.bytes { return false }
+    var p: alias.Place = undefined
+    var q: alias.Place = undefined
+    if !alias.placeOf(f, value, false, &p) { return false }
+    alias.rootOf(f, base, &q)
+    return alias.exact(&p) && alias.exact(&q) && p.kind == q.kind && p.root == q.root && p.offset == q.offset +% @intCast(i64, as.*.disp)
+}
+
+// A load through the address a choice gave.
+fn throughAddress(f: *ir.Func, id: u32) -> u32 {
+    const n = &f.*.nodes[id]
+    if n.*.b != NONE32 || f.*.mems[n.*.aux].flags >> ir.M_ORDER_SHIFT != 0 { return NONE32 }
+    var c: Choice = undefined
+    if !choice(f, ir.resolve(f, n.*.a), &c) { return NONE32 }
+    const t = &f.*.nodes[c.cond]
+    if t.*.op != ops.FCMP { return NONE32 }
+    const a = ir.resolve(f, t.*.a)
+    const b = ir.resolve(f, t.*.b)
+    var x: u32 = NONE32
+    var y: u32 = NONE32
+    if loadedFrom(f, a, id, c.yes) && loadedFrom(f, b, id, c.no) {
+        x = a
+        y = b
+    } else if loadedFrom(f, b, id, c.yes) && loadedFrom(f, a, id, c.no) {
+        x = b
+        y = a
+    } else {
+        return NONE32
+    }
+    if !unchanged(f, a, id) || !unchanged(f, b, id) { return NONE32 }
+    return smaller(f, c.cond, x, y, n.*.ty, id)
+}
+
+const WEB: u32 = 16
+
+// The phis of words one float goes through.
+const Web = struct {
+    // (The webs made in this run: the word's phi and the float's.)
+    keptCount: u32
+    keptWord: [32]u32
+    keptFloat: [32]u32
+    f: *ir.Func
+    ty: u8
+    width: u32
+    count: u32
+    old: [16]u32
+    made: [16]u32
+}
+
+fn webIndex(w: *Web, phi: u32) -> u32 {
+    var k: u32 = 0
+    while k < w.*.count {
+        if w.*.old[k] == phi { return k }
+        k += 1
+    }
+    return NONE32
+}
+
+// The phi of floats beside the phi of their words, or NONE32. Every way
+// into the web must bring a float or a constant, and one of them a float.
+fn floatPhi(w: *Web, phi: u32, ty: u8) -> u32 {
+    const f = w.*.f
+    var at: u32 = 0
+    while at < w.*.keptCount && at < 32 {
+        if w.*.keptWord[at] == phi && f.*.nodes[w.*.keptFloat[at]].ty == ty { return w.*.keptFloat[at] }
+        at += 1
+    }
+    w.*.ty = ty
+    w.*.width = if ty == ops.T_F32 { 4 } else { 8 }
+    w.*.count = 1
+    w.*.old[0] = phi
+    var floats: u32 = 0
+    var bits: u64 = 0
+    at = 0
+    while at < w.*.count {
+        const id = w.*.old[at]
+        at += 1
+        const ways = f.*.blocks[f.*.nodes[id].block].predCount
+        var k: u32 = 0
+        while k < ways {
+            const v = ir.resolve(f, ir.phiArg(f, id, k))
+            k += 1
+            if vector.wholeBits(f, v, w.*.width, &bits) { continue }
+            if vector.wholeFloat(f, v, ty) != NONE32 {
+                floats += 1
+                continue
+            }
+            const word = vector.wholeWord(f, v, w.*.width)
+            if word == NONE32 || f.*.nodes[word].op != ops.PHI { return NONE32 }
+            if webIndex(w, word) != NONE32 { continue }
+            if w.*.count == WEB { return NONE32 }
+            w.*.old[w.*.count] = word
+            w.*.count += 1
+        }
+    }
+    if floats == 0 { return NONE32 }
+    at = 0
+    while at < w.*.count {
+        w.*.made[at] = ir.addPhi(f, f.*.nodes[w.*.old[at]].block, ty)
+        at += 1
+    }
+    at = 0
+    while at < w.*.count {
+        const id = w.*.old[at]
+        const b = f.*.nodes[id].block
+        const ways = f.*.blocks[b].predCount
+        var k: u32 = 0
+        while k < ways {
+            const v = ir.resolve(f, ir.phiArg(f, id, k))
+            var value: u32 = NONE32
+            if vector.wholeBits(f, v, w.*.width, &bits) {
+                const from = ir.predBlock(f, b, k)
+                value = ir.constant(f, from, f.*.blocks[from].last, ty, bits)
+            } else {
+                value = vector.wholeFloat(f, v, ty)
+                if value == NONE32 { value = w.*.made[webIndex(w, vector.wholeWord(f, v, w.*.width))] }
+            }
+            ir.setPhiArg(f, w.*.made[at], k, value)
+            k += 1
+        }
+        w.*.keptWord[w.*.keptCount & 31] = id
+        w.*.keptFloat[w.*.keptCount & 31] = w.*.made[at]
+        w.*.keptCount += 1
+        at += 1
+    }
+    return w.*.made[0]
+}
+
+// --- constants ---
+
+// The bits of the float constant `value`; false: it is none.
+fn constantOf(f: *ir.Func, value: u32, bits: *u64) -> bool {
+    const id = ir.resolve(f, value)
+    const n = &f.*.nodes[id]
+    if !ops.isFloat(n.*.ty) || (n.*.op != ops.BITCAST && n.*.op != ops.CONST) { return false }
+    const from = if n.*.op == ops.CONST { id } else { ir.resolve(f, n.*.a) }
+    if f.*.nodes[from].op != ops.CONST { return false }
+    bits.* = ir.constBits(f, from)
+    if n.*.ty == ops.T_F32 { bits.* &= 0xFFFFFFFF }
+    return true
+}
+
+// Zero, or a normal number.
+fn tame(bits: u64, ty: u8) -> bool {
+    if ty == ops.T_F32 {
+        const exponent = (bits >> 23) & 0xFF
+        return bits & 0x7FFFFFFF == 0 || (exponent != 0 && exponent != 0xFF)
+    }
+    const exponent = (bits >> 52) & 0x7FF
+    return bits & 0x7FFFFFFFFFFFFFFF == 0 || (exponent != 0 && exponent != 0x7FF)
+}
+
+fn isZero(bits: u64, ty: u8) -> bool { return bits & (if ty == ops.T_F32 { 0x7FFFFFFF } else { 0x7FFFFFFFFFFFFFFF }) == 0 }
+
+fn bits32(value: f32) -> u64 { return @intCast(u64, @bitCast(u32, value)) }
+fn single(bits: u64) -> f32 { return @bitCast(f32, @intCast(u32, bits & 0xFFFFFFFF)) }
+
+fn arithmetic(op: u16, ty: u8, x: u64, y: u64) -> u64 {
+    if ty == ops.T_F32 {
+        const a = single(x)
+        const b = single(y)
+        if op == ops.FADD { return bits32(a + b) }
+        if op == ops.FSUB { return bits32(a - b) }
+        if op == ops.FMUL { return bits32(a * b) }
+        return bits32(a / b)
+    }
+    const a: f64 = @bitCast(f64, x)
+    const b: f64 = @bitCast(f64, y)
+    if op == ops.FADD { return @bitCast(u64, a + b) }
+    if op == ops.FSUB { return @bitCast(u64, a - b) }
+    if op == ops.FMUL { return @bitCast(u64, a * b) }
+    return @bitCast(u64, a / b)
+}
+
+// The node's value when its operands are constants (NONE32: it stays).
+fn folded(f: *ir.Func, id: u32) -> u32 {
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    const ty = n.*.ty
+    var x: u64 = 0
+    var y: u64 = 0
+    var value: u64 = 0
+    if op == ops.BITCAST {
+        if !constantOf(f, id, &x) { return NONE32 }
+        return ir.constant(f, n.*.block, id, ty, x)
+    }
+    if op == ops.ITOF {
+        const from = ir.resolve(f, n.*.a)
+        if f.*.nodes[from].op != ops.CONST { return NONE32 }
+        const integer = @bitCast(i64, ir.constBits(f, from))
+        value = if ty == ops.T_F32 { bits32(@floatFromInt(f32, integer)) } else { @bitCast(u64, @floatFromInt(f64, integer)) }
+    } else if op == ops.FEXT || op == ops.FTRUNC {
+        const other = if op == ops.FEXT { ops.T_F32 } else { ops.T_F64 }
+        if !constantOf(f, n.*.a, &x) || !tame(x, other) { return NONE32 }
+        if op == ops.FEXT {
+            value = @bitCast(u64, @floatCast(f64, single(x)))
+        } else {
+            const wide: f64 = @bitCast(f64, x)
+            value = bits32(@floatCast(f32, wide))
+        }
+        if isZero(value, ty) && !isZero(x, other) { return NONE32 }
+    } else {
+        if !constantOf(f, n.*.a, &x) || !constantOf(f, n.*.b, &y) || !tame(x, ty) || !tame(y, ty) { return NONE32 }
+        if op == ops.FDIV && isZero(y, ty) { return NONE32 }
+        value = arithmetic(op, ty, x, y)
+        // (Too small for any float at all.)
+        if isZero(value, ty) && !isZero(x, ty) && !isZero(y, ty) && op != ops.FADD && op != ops.FSUB { return NONE32 }
+    }
+    if !tame(value, ty) { return NONE32 }
+    return ir.constant(f, f.*.nodes[id].block, id, ty, value)
+}
+
+// A division by a power of two whose reciprocal is a normal number: the
+// product with it, the same number for every operand.
+fn reciprocal(f: *ir.Func, id: u32) -> u32 {
+    const n = &f.*.nodes[id]
+    const ty = n.*.ty
+    var y: u64 = 0
+    if n.*.op != ops.FDIV || !constantOf(f, n.*.b, &y) || !tame(y, ty) || isZero(y, ty) { return NONE32 }
+    if y & (if ty == ops.T_F32 { 0x7FFFFF } else { 0xFFFFFFFFFFFFF }) != 0 { return NONE32 }
+    const one: u64 = if ty == ops.T_F32 { 0x3F800000 } else { 0x3FF0000000000000 }
+    const value = arithmetic(ops.FDIV, ty, one, y)
+    if !tame(value, ty) || isZero(value, ty) { return NONE32 }
+    const a = n.*.a
+    return ir.add(f, n.*.block, id, ops.FMUL, ty, a, ir.constant(f, n.*.block, id, ty, value), NONE32)
+}
+
+// x - 0, x + -0, x * 1, x / 1: x, whatever it is.
+fn neutral(f: *ir.Func, id: u32) -> u32 {
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    const single_width = n.*.ty == ops.T_F32
+    if op != ops.FSUB && op != ops.FADD && op != ops.FMUL && op != ops.FDIV { return NONE32 }
+    const minus: u64 = if single_width { 0x80000000 } else { 0x8000000000000000 }
+    const one: u64 = if single_width { 0x3F800000 } else { 0x3FF0000000000000 }
+    const nothing = if op == ops.FSUB { 0 } else if op == ops.FADD { minus } else { one }
+    var x: u64 = 0
+    if constantOf(f, n.*.b, &x) && x == nothing { return ir.resolve(f, n.*.a) }
+    if (op == ops.FADD || op == ops.FMUL) && constantOf(f, n.*.a, &x) && x == nothing { return ir.resolve(f, n.*.b) }
+    return NONE32
+}
+
+fn isArithmetic(op: u16) -> bool { return op == ops.FADD || op == ops.FSUB || op == ops.FMUL || op == ops.FDIV || op == ops.ITOF || op == ops.FEXT || op == ops.FTRUNC }
+
+pub fn run(f: *ir.Func) -> u32 {
+    if !f.*.session.*.config.vectors { return 0 }
+    var web: Web = undefined
+    const w = &web
+    w.*.f = f
+    w.*.keptCount = 0
+    var changes: u32 = 0
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD != 0 {
+            b += 1
+            continue
+        }
+        var id = f.*.blocks[b].first
+        while id != NONE32 {
+            const next = f.*.nodes[id].next
+            const op = f.*.nodes[id].op
+            const ty = f.*.nodes[id].ty
+            if !ops.isFloat(ty) || (op != ops.BITCAST && op != ops.PHI && op != ops.LOAD && !isArithmetic(op)) {
+                id = next
+                continue
+            }
+            f.*.currentSource = f.*.sources[id]
+            var made: u32 = NONE32
+            var c: Choice = undefined
+            const width: u32 = if ty == ops.T_F32 { 4 } else { 8 }
+            if isArithmetic(op) {
+                made = folded(f, id)
+                if made == NONE32 { made = neutral(f, id) }
+                if made == NONE32 { made = reciprocal(f, id) }
+            } else if op == ops.LOAD {
+                made = throughAddress(f, id)
+            } else if op == ops.PHI {
+                if choice(f, id, &c) { made = smaller(f, c.cond, c.yes, c.no, ty, ir.firstNonPhi(f, b)) }
+            } else {
+                made = folded(f, id)
+                if made == NONE32 { made = vector.wholeFloat(f, id, ty) }
+                if made == NONE32 {
+                    const word = vector.wholeWord(f, id, width)
+                    if word != NONE32 && (choice(f, word, &c) || masked(f, word, width, &c)) { made = smaller(f, c.cond, floatIn(f, c.yes, ty), floatIn(f, c.no, ty), ty, id) }
+                    if made == NONE32 && word != NONE32 && f.*.nodes[word].op == ops.PHI && f.*.session.*.fuel != 0 { made = floatPhi(w, word, ty) }
+                }
+            }
+            if made != NONE32 {
+                const s = f.*.session
+                if s.*.fuel == 0 {
+                    ir.sweep(f)
+                    return changes
+                }
+                s.*.fuel -= 1
+                ir.forward(f, id, made)
+                changes += 1
+            }
+            id = next
+        }
+        b += 1
+    }
+    if changes != 0 { ir.sweep(f) }
+    return changes
+}

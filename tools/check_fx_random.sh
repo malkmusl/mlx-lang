@@ -5,8 +5,8 @@
 # taken in one branch, big frames, many arguments, varargs) through
 # mlx-cc's old code generator and the fast one (docs/internals/
 # fast-backend.md), level 1 and 2, with the verifier and the allocation's
-# checker, both back to the LIR and by its own machine code, and with
-# every body inlined that can be: every
+# checker, both back to the LIR and by its own machine code, with
+# every body inlined that can be, and without any pass: every
 # program must print the same in every way, also when one half of it is
 # the old way's and the other the new one's (the calls between them are
 # the ABI). Then as many programs of small functions on edge values
@@ -14,13 +14,24 @@
 # comparisons compared, divisions by constants, small loops) and as many
 # of small functions on memory (tools/fx/random_memory.py: pointers that
 # meet at any offset, accesses over each other, copies, whole structs,
-# locals whose address leaves in one branch). Where a g++ is installed its
-# -O0 is the reference too; it only compares, nothing is built with it.
+# locals whose address leaves in one branch), on values and addresses
+# with several readers of different widths (tools/fx/random_forms.py: for
+# the selection of instructions), on places in memory read, asked and
+# changed as something wider, narrower or of the other sign
+# (tools/fx/random_widths.py: for what is read or changed in place), of functions that lend their objects
+# to calls (tools/fx/random_lent.py: callees that give them back or keep
+# them) and on values of 128 bits (tools/fx/random_vectors.py: SSE2's
+# intrinsics, GCC's vectors, lanes one by one). Where a g++ is installed
+# its -O0 is the reference too; it only compares, nothing is built with
+# it.
 #
 #   tools/check_fx_random.sh [COUNT] [FIRST_SEED] [SIZE]    (40, 1, 1.0)
 #
 # A program that differs is named by its seed: tools/fx/random_program.py
-# SEED SIZE (random_arith.py SEED, random_memory.py SEED) writes it again.
+# SEED SIZE (random_arith.py SEED, random_memory.py SEED,
+# random_forms.py SEED, random_widths.py SEED, random_lent.py SEED,
+# random_vectors.py SEED)
+# writes it again.
 set -euo pipefail
 # to_end READER...: a pipe's reader that stops early (head, grep -q), and after it the pipe read to its end (tools/check_script_pipes.sh).
 to_end() { local status=0; "$@" || status=$?; cat > /dev/null; return "$status"; }
@@ -51,7 +62,7 @@ run() { # PROGRAM NAME: its output and exit status into NAME.out
 }
 same() { cmp -s "$work/$reference.out" "$work/$1.out" || fail "seed $seed ($kind): $2 prints otherwise than $reference: $(diff "$work/$reference.out" "$work/$1.out" | to_end head -n 6)"; }
 
-every_way() { # the fast back end's five ways against the reference
+every_way() { # the fast back end's six ways against the reference
     local level backend
     for level in 1 2; do
         for backend in x86 lir; do
@@ -68,6 +79,14 @@ every_way() { # the fast back end's five ways against the reference
     )
     run "$work/new" new
     same new "every body inlined, MLX_FX=2 MLX_FX_BACKEND=x86"
+    # No pass runs: the selection gets what the front end wrote, which the
+    # passes would have made simpler.
+    (
+        export MLX_FX_PASSES=none
+        build 2 x86 "$work/new"
+    )
+    run "$work/new" new
+    same new "without passes, MLX_FX=2 MLX_FX_BACKEND=x86"
 }
 
 done_count=0
@@ -98,13 +117,18 @@ for ((seed = first; seed < first + count; seed++)); do
 done
 echo "ok   $done_count random programs from seed $first, size $size: the same from ${gxx:+g++ -O0, }MLX_FX=0, 1, 2 and from halves of both ($left left out)"
 
-source=p.c
-for kind in random_arith.py random_memory.py; do
+for kind in random_arith.py random_memory.py random_forms.py random_widths.py random_lent.py random_vectors.py; do
+    source=p.c
+    language=c
+    if [[ $kind == random_vectors.py ]]; then
+        source=p.cpp
+        language=c++
+    fi
     for ((seed = first; seed < first + count; seed++)); do
-        python3 "tools/fx/$kind" "$seed" > "$work/p.c"
+        python3 "tools/fx/$kind" "$seed" > "$work/$source"
         reference=old
         if [[ -n $gxx ]]; then
-            "$gxx" -x c -O0 -w -fwrapv -fno-strict-aliasing -ffp-contract=off -o "$work/reference" "$work/p.c" 2> "$work/err" || fail "seed $seed ($kind) is no C to g++: $(head -3 "$work/err")"
+            "$gxx" -x "$language" -O0 -w -fwrapv -fno-strict-aliasing -ffp-contract=off -o "$work/reference" "$work/$source" 2> "$work/err" || fail "seed $seed ($kind) is no $language to g++: $(head -3 "$work/err")"
             run "$work/reference" g++
             reference=g++
         fi

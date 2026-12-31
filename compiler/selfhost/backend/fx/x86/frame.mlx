@@ -1,8 +1,10 @@
 // The frame (design 8.1): where the objects and the slots are, the
 // prologue and the epilogue.
 //
-// Every function has a frame with rbp as its base (std.crash and
-// mlx-profile walk the chain of saved rbp):
+// A function has a frame with rbp as its base (std.crash and
+// mlx-profile walk the chain of saved rbp); only a leaf that touches
+// nothing of it has none (`framed`), and a way through the function that
+// touches nothing of it may do without (ra/savepoints.mlx):
 //
 //     rbp + 16 + 8k   the caller's stack arguments (objects with
 //                     O_INCOMING; an O_FRAME object whose `fixed` is not
@@ -12,14 +14,17 @@
 //     rbp - 8 ..      the callee-saved registers the function writes
 //                     (Result.usedCalleeSaved), pushed in the order of
 //                     their numbers; rounded up to 16 bytes: `saved`
-//     below           the front end's places: an O_FRAME object is at
-//                     rbp - saved - fixed; up to the largest `fixed`,
-//                     rounded up to 16 bytes: `client`
-//     below           the allocation's area of Result.slotBytes bytes:
+//     below           two areas, the smaller one first, so that most of
+//                     what is named often is within a byte of rbp (`above`
+//                     is what stands before an area):
+//                     the front end's places: an O_FRAME object is at
+//                     rbp - saved - above - fixed; up to the largest
+//                     `fixed`, rounded up to 16 bytes: `client`;
+//                     the allocation's area of Result.slotBytes bytes:
 //                     slot n is the eight bytes at
-//                     rbp - saved - client - 8 (n + 1), an object that is
+//                     rbp - saved - above - 8 (n + 1), an object that is
 //                     not the front end's at
-//                     rbp - saved - client - Result.objectOffsets[object]
+//                     rbp - saved - above - Result.objectOffsets[object]
 //     rsp ..          the arguments a call passes on the stack
 //                     (MFunc.outgoingBytes), at rsp + 8k
 //
@@ -30,11 +35,15 @@
 //     sub rsp, MFunc.frameBytes
 //     ...
 //     leave; ret                       (no saved register)
-//     lea rsp, [rbp - 8 count]; pop each; pop rbp; ret
+//     add rsp, frameBytes (from 128 bytes on lea rsp, [rbp - 8 count]);
+//     pop each; pop rbp; ret
 const ir = @import("../ir.mlx")
 const mir = @import("../mir.mlx")
 const ops = @import("../ops.mlx")
 const regs = @import("./regs.mlx")
+const insts = @import("./insts.mlx")
+const client = @import("../client.mlx")
+const live = @import("../ra/live.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -63,19 +72,24 @@ pub fn clientBytes(f: *ir.Func) -> u32 {
     return (@intCast(u32, most) + 15) & 0xFFFFFFF0
 }
 
-// The place of an object, from rbp.
-pub fn objectPlace(m: *mir.MFunc, a: *const mir.Result, object: u32) -> i32 {
+// What stands between the saved registers and the front end's places, and
+// between them and the allocation's area: one of them is 0.
+pub fn aboveClient(a: *const mir.Result, client: u32) -> u32 { return if a.*.slotBytes < client { (a.*.slotBytes + 15) & 0xFFFFFFF0 } else { 0 } }
+pub fn aboveSlots(a: *const mir.Result, client: u32) -> u32 { return if a.*.slotBytes < client { 0 } else { client } }
+
+// The place of an object, from rbp (`client`: clientBytes).
+pub fn objectPlace(m: *mir.MFunc, a: *const mir.Result, client: u32, object: u32) -> i32 {
     const record = &m.*.f.*.objects[object]
     if record.*.flags & ir.O_FRAME != 0 {
         if record.*.fixed <= 0 { return @intCast(i32, 0 - record.*.fixed) }
-        return 0 - @intCast(i32, savedBytes(m)) - @intCast(i32, record.*.fixed)
+        return 0 - @intCast(i32, savedBytes(m)) - @intCast(i32, aboveClient(a, client)) - @intCast(i32, record.*.fixed)
     }
-    return 0 - @intCast(i32, savedBytes(m)) - @intCast(i32, clientBytes(m.*.f)) - a.*.objectOffsets[object]
+    return 0 - @intCast(i32, savedBytes(m)) - @intCast(i32, aboveSlots(a, client)) - a.*.objectOffsets[object]
 }
 
-// The place of a slot, from rbp.
-pub fn slotPlace(saved: u32, client: u32, slot: u32) -> i32 {
-    return 0 - @intCast(i32, saved) - @intCast(i32, client) - @intCast(i32, (slot + 1) * 8)
+// The place of a slot, from rbp (`above`: aboveSlots).
+pub fn slotPlace(saved: u32, above: u32, slot: u32) -> i32 {
+    return 0 - @intCast(i32, saved) - @intCast(i32, above) - @intCast(i32, (slot + 1) * 8)
 }
 
 // The places of the front end's objects packed (Pack): JSC's allocator
@@ -306,42 +320,54 @@ fn numberObjects(p: *Pack) -> void {
 
 fn runBytes(p: *Pack, k: u32) -> i64 { return ((p.*.reach[k] + 15) & -16) - (p.*.near[k] & -16) }
 
-// The runs' places: those apart from all one behind the other, then each
-// that shares at the first place where none of those before it that live
-// with it is.
+// The runs' places: the small ones first, whose bytes are named one by
+// one and lie within a byte of rbp then (a path of 432 bytes above a
+// rectangle of 16 made each of its accesses 3 bytes longer). Of each kind
+// those apart from all one behind the other, then each that shares at the
+// first place where none of those before it that live with it is.
+const SMALL_RUN: i64 = 64
 fn placeRuns(p: *Pack) -> void {
     var end: i64 = 0
-    var k: u32 = 0
-    while k < p.*.count {
-        if p.*.shares[k] == 0 {
-            p.*.place[k] = end
-            end += runBytes(p, k)
-        }
-        k += 1
-    }
-    k = 0
-    while k < p.*.count {
-        if p.*.shares[k] != 0 {
-            const bytes = runBytes(p, k)
-            var at = end
-            var again = true
-            while again {
-                again = false
-                var j: u32 = 0
-                while j < k {
-                    if p.*.shares[j] != 0 && keptApart(p, j, k) {
-                        const below = p.*.place[j] + runBytes(p, j)
-                        if at < below && p.*.place[j] < at + bytes {
-                            at = below
-                            again = true
-                        }
-                    }
-                    j += 1
-                }
+    var large = false
+    while true {
+        var k: u32 = 0
+        while k < p.*.count {
+            if p.*.shares[k] == 0 && (runBytes(p, k) > SMALL_RUN) == large {
+                p.*.place[k] = end
+                end += runBytes(p, k)
             }
-            p.*.place[k] = at
+            k += 1
         }
-        k += 1
+        var most = end
+        k = 0
+        while k < p.*.count {
+            const bytes = runBytes(p, k)
+            if p.*.shares[k] != 0 && (bytes > SMALL_RUN) == large {
+                var at = end
+                var again = true
+                while again {
+                    again = false
+                    var j: u32 = 0
+                    while j < k {
+                        const other = runBytes(p, j)
+                        if p.*.shares[j] != 0 && (other > SMALL_RUN) == large && keptApart(p, j, k) {
+                            const below = p.*.place[j] + other
+                            if at < below && p.*.place[j] < at + bytes {
+                                at = below
+                                again = true
+                            }
+                        }
+                        j += 1
+                    }
+                }
+                p.*.place[k] = at
+                if at + bytes > most { most = at + bytes }
+            }
+            k += 1
+        }
+        end = most
+        if large { return }
+        large = true
     }
 }
 
@@ -468,12 +494,77 @@ fn pack(f: *ir.Func) -> void {
     ir.release(s, m)
 }
 
+// Whether the instruction needs the frame for more than a callee-saved
+// register: a call or what is not ours to read (an opaque, a global's
+// address by the client), a trap (12.1 C28), a place of the frame.
+pub fn touchesBeside(m: *mir.MFunc, a: *const mir.Result, id: u32) -> bool {
+    const inst = &m.*.insts[id]
+    if inst.*.flags & mir.MI_DEAD != 0 { return false }
+    const op = inst.*.op
+    if op == insts.CALL || op == insts.CALL_INDIRECT || op == insts.OPAQUE || op == insts.GLOBAL || op == insts.UD2 { return true }
+    // (mlx4's: a jump to a trap; a system call may be a clone, whose
+    // child goes on with the frame it is given; rbp read.)
+    if op == insts.TRAP_IF || op == insts.SYSCALL || (op == insts.STATE && mir.payloadOf(m.*.operands[inst.*.first + 1]) == ops.MR_FRAME) { return true }
+    var k: u32 = 0
+    while k < @intCast(u32, inst.*.count) {
+        const word = m.*.operands[inst.*.first + k]
+        const kind = mir.kindOf(word)
+        if kind == mir.K_OBJECT || kind == mir.K_SLOT { return true }
+        if kind == mir.K_PHYS && (live.physOf(word) == @intCast(u32, regs.RBP) || live.physOf(word) == @intCast(u32, regs.RSP)) { return true }
+        if kind == mir.K_REG && a.*.locations[inst.*.first + k] >= 64 { return true }
+        k += 1
+    }
+    return false
+}
+
+// Whether it needs the frame.
+pub fn touches(m: *mir.MFunc, a: *const mir.Result, id: u32) -> bool {
+    if touchesBeside(m, a, id) { return true }
+    const inst = &m.*.insts[id]
+    if inst.*.flags & mir.MI_DEAD != 0 { return false }
+    var k: u32 = 0
+    while k < @intCast(u32, inst.*.count) {
+        const place = a.*.locations[inst.*.first + k]
+        const kind = mir.kindOf(m.*.operands[inst.*.first + k])
+        if (kind == mir.K_REG || kind == mir.K_PHYS) && place < 16 && (regs.CALLEE_SAVED >> @intCast(u5, place)) & 1 != 0 { return true }
+        k += 1
+    }
+    return false
+}
+
+// Whether the function needs its frame. One that touches none of it has
+// none: std.crash finds its caller by the word at rsp, which must be the
+// return address all through the function.
+fn framed(m: *mir.MFunc, a: *const mir.Result) -> bool {
+    var b: u32 = 0
+    while b < m.*.blockCount {
+        const mb = &m.*.blocks[b]
+        var k: u32 = 0
+        while k < mb.*.count {
+            if touches(m, a, mb.*.first + k) { return true }
+            k += 1
+        }
+        b += 1
+    }
+    return false
+}
+
 pub fn frame(m: *mir.MFunc, a: *const mir.Result) -> void {
     pack(m.*.f)
     m.*.savedMask = a.*.usedCalleeSaved & regs.CALLEE_SAVED & ~regs.RESERVED
+    if m.*.f.*.enters & ir.ENTERS_EXPORT != 0 { m.*.savedMask |= regs.ARENA }
     m.*.slotBytes = a.*.slotBytes
-    m.*.usesFramePointer = true
     const pushed = savedCount(m.*.savedMask) * 8
-    const below = (clientBytes(m.*.f) + a.*.slotBytes + m.*.outgoingBytes + 15) & 0xFFFFFFF0
+    // (The allocation's area as it stands: above the front end's places
+    // it is rounded up for them.)
+    const places = clientBytes(m.*.f)
+    const above = aboveClient(a, places)
+    const slot_bytes = if above != 0 { above } else { a.*.slotBytes }
+    const below = (places + slot_bytes + m.*.outgoingBytes + 15) & 0xFFFFFFF0
     m.*.frameBytes = savedBytes(m) - pushed + below
+    m.*.usesFramePointer = m.*.f.*.enters != 0 || framed(m, a) || m.*.session.*.config.plain & client.PLAIN_FRAMES != 0
+    if !m.*.usesFramePointer {
+        m.*.savedMask = 0
+        m.*.frameBytes = 0
+    }
 }

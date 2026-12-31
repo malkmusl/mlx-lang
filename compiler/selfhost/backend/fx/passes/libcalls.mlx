@@ -1,0 +1,433 @@
+// libcalls: the C library's functions of memory whose size is a
+// constant are loads and stores in place of their call, and strlen of a
+// literal is its number (design 4.9).
+//
+//   - memcpy of 1, 2, 4 or 8 bytes: one load, one store (std::bit_cast,
+//     an unaligned read); of up to COPY_LIMIT: the node memcpy, which
+//     the passes see through and the back end makes of moves;
+//   - memmove: the same where the two places are apart for certain, else
+//     every load before the first store, up to MOVE_LIMIT;
+//   - memset: of zeros the node memzero, of another byte stores;
+//   - memcmp and bcmp of 1 byte: the difference; of up to
+//     COMPARE_LIMIT, when only its being 0 is asked: words compared,
+//     exclusive ors joined;
+//   - strlen of constant data: counted here;
+//   - a call left of a function that only reads (strlen, memcmp, ...)
+//     writes nothing (Call.effects), so what is known of the memory
+//     stays known behind it;
+//   - a function that does not return: a trap in place of what follows,
+//     and the call is a cold one.
+//
+// Whose names these are the client says (Client.callee, only asked with
+// Config.knowsCallees): a function the unit itself defines is its own.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const uses = @import("../uses.mlx")
+const alias = @import("../alias.mlx")
+const cfg = @import("../cfg.mlx")
+const client = @import("../client.mlx")
+const clean = @import("./clean.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+pub const COPY_LIMIT: u64 = 64
+pub const MOVE_LIMIT: u64 = 32
+pub const FILL_LIMIT: u64 = 32
+pub const ZERO_LIMIT: u64 = 128
+pub const COMPARE_LIMIT: u64 = 32
+const LONGEST_TEXT: usize = 65536
+const ONES: u64 = 0x0101010101010101
+
+// The functions, by name.
+pub const L_NONE: u8 = 0
+pub const L_MEMCPY: u8 = 1
+pub const L_MEMMOVE: u8 = 2
+pub const L_MEMSET: u8 = 3
+pub const L_MEMCMP: u8 = 4
+pub const L_BCMP: u8 = 5
+pub const L_BZERO: u8 = 6
+pub const L_STRLEN: u8 = 7
+// It reads memory and returns a number or an address, no more.
+pub const L_READS: u8 = 8
+
+fn same(name: [*]const u8, length: usize, text: []const u8) -> bool {
+    if length != text.length { return false }
+    var k: usize = 0
+    while k < length {
+        if name[k] != text[k] { return false }
+        k += 1
+    }
+    return true
+}
+
+pub fn named(name: [*]const u8, length: usize) -> u8 {
+    if length < 4 || length > 7 { return L_NONE }
+    if same(name, length, "memcpy") { return L_MEMCPY }
+    if same(name, length, "memmove") { return L_MEMMOVE }
+    if same(name, length, "memset") { return L_MEMSET }
+    if same(name, length, "memcmp") { return L_MEMCMP }
+    if same(name, length, "bcmp") { return L_BCMP }
+    if same(name, length, "bzero") { return L_BZERO }
+    if same(name, length, "strlen") { return L_STRLEN }
+    if same(name, length, "strcmp") || same(name, length, "strncmp") || same(name, length, "memchr") || same(name, length, "strchr") || same(name, length, "strrchr") || same(name, length, "strstr") { return L_READS }
+    return L_NONE
+}
+
+fn argumentsOf(which: u8) -> u32 {
+    if which == L_STRLEN { return 1 }
+    if which == L_BZERO { return 2 }
+    return 3
+}
+
+// Which of them the call record calls (L_NONE: none, or one the unit
+// defines), and into `bits` what else the client knows of its callee.
+pub fn calledBy(f: *ir.Func, record: *const ir.Call, bits: *u32) -> u8 {
+    bits.* = 0
+    const s = f.*.session
+    if !s.*.config.knowsCallees || record.*.sym == NONE32 { return L_NONE }
+    const sym = &f.*.syms[record.*.sym]
+    if sym.*.kind != ir.SYM_FUNC { return L_NONE }
+    bits.* = s.*.client.callee(s.*.client.context, sym.*.name, @intCast(usize, sym.*.length))
+    if bits.* & client.CALLEE_LIBC == 0 { return L_NONE }
+    const which = named(sym.*.name, @intCast(usize, sym.*.length))
+    if which == L_NONE { return L_NONE }
+    if which == L_READS { return which }
+    if record.*.argCount != argumentsOf(which) || record.*.ret1 != 0 || record.*.ret0 == 2 { return L_NONE }
+    // (The function is compiled itself, from a source that says it with
+    // its own name.)
+    if f.*.name != NONE32 {
+        const own = &f.*.syms[f.*.name]
+        if named(own.*.name, @intCast(usize, own.*.length)) != L_NONE { return L_NONE }
+    }
+    return which
+}
+
+const Calls = struct {
+    f: *ir.Func
+    // The call being replaced: the new nodes go in front of it.
+    at: u32
+    block: u32
+}
+
+fn konst(c: *Calls, value: u64) -> u32 { return ir.constant(c.*.f, c.*.block, c.*.at, ops.T_I64, value) }
+
+fn make(c: *Calls, op: u16, a: u32, b: u32) -> u32 { return ir.add(c.*.f, c.*.block, c.*.at, op, ops.T_I64, a, b, NONE32) }
+
+fn load(c: *Calls, from: u32, offset: u64, bytes: u64) -> u32 {
+    const f = c.*.f
+    const id = ir.add(f, c.*.block, c.*.at, ops.LOAD, ops.T_I64, from, NONE32, NONE32)
+    f.*.nodes[id].aux = ir.addMem(f, @intCast(i32, offset), 0, @intCast(u8, bytes), 0, ir.CLS_WORLD)
+    f.*.mems[f.*.nodes[id].aux].cls = alias.classOf(f, id)
+    return id
+}
+
+fn store(c: *Calls, to: u32, offset: u64, bytes: u64, value: u32) -> void {
+    const f = c.*.f
+    const id = ir.add(f, c.*.block, c.*.at, ops.STORE, ops.T_NONE, to, NONE32, value)
+    f.*.nodes[id].aux = ir.addMem(f, @intCast(i32, offset), 0, @intCast(u8, bytes), 0, ir.CLS_WORLD)
+    f.*.mems[f.*.nodes[id].aux].cls = alias.classOf(f, id)
+}
+
+fn isWord(bytes: u64) -> bool { return bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8 }
+
+// The access `k` of the least number of them that cover `bytes` bytes:
+// words from the start on, the last one over what the one before it has
+// done already where the rest is no word. Its offset and its bytes; no
+// bytes: there is none.
+pub fn piece(bytes: u64, k: u64) -> (u64, u64) {
+    if bytes >= 8 {
+        if k * 8 >= bytes { return (0, 0) }
+        const rest = bytes - k * 8
+        if rest >= 8 { return (k * 8, 8) }
+        if isWord(rest) { return (k * 8, rest) }
+        return (bytes - 8, 8)
+    }
+    if bytes >= 4 {
+        if k == 0 { return (0, 4) }
+        if k == 1 && isWord(bytes - 4) { return (4, bytes - 4) }
+        if k == 1 && bytes > 4 { return (bytes - 4, 4) }
+        return (0, 0)
+    }
+    if bytes == 3 {
+        if k == 0 { return (0, 2) }
+        if k == 1 { return (2, 1) }
+        return (0, 0)
+    }
+    if k == 0 && bytes > 0 { return (0, bytes) }
+    return (0, 0)
+}
+
+// Whether the two addresses are in two objects for certain.
+fn apart(f: *ir.Func, a: u32, b: u32) -> bool {
+    var p: alias.Place = undefined
+    var q: alias.Place = undefined
+    alias.rootOf(f, a, &p)
+    alias.rootOf(f, b, &q)
+    if alias.strangers(f, &p, &q) { return true }
+    const p_own = p.kind == alias.K_OBJECT && alias.objectClass(f, p.root) != ir.CLS_WORLD
+    const q_own = q.kind == alias.K_OBJECT && alias.objectClass(f, q.root) != ir.CLS_WORLD
+    if p.kind == q.kind && p.root == q.root { return false }
+    if p_own || q_own { return true }
+    // (Nothing is written to constant data.)
+    if q.kind == alias.K_GLOBAL && isConstant(f, q.root) { return true }
+    return p.kind == alias.K_OBJECT && q.kind == alias.K_OBJECT
+}
+
+fn isConstant(f: *ir.Func, sym: u32) -> bool {
+    var byte: [8]u8 = undefined
+    return bytesOf(f, sym, 0, 1, &byte)
+}
+
+fn bytesOf(f: *ir.Func, sym: u32, offset: i64, count: usize, out: *[8]u8) -> bool {
+    const record = &f.*.syms[sym]
+    if record.*.client == 0 || record.*.kind != ir.SYM_EXTERNAL || offset < 0 { return false }
+    var view: [*]u8 = undefined
+    unsafe { view = @ptrCast([*]u8, out) }
+    const c = &f.*.session.*.client
+    return c.*.constantBytes(c.*.context, record.*.client, @intCast(usize, offset), count, view)
+}
+
+// The length of the text at the address (constant data), or false.
+fn textLength(f: *ir.Func, address: u32, length: *u64) -> bool {
+    var p: alias.Place = undefined
+    alias.rootOf(f, address, &p)
+    if p.kind != alias.K_GLOBAL || !alias.exact(&p) { return false }
+    var byte: [8]u8 = undefined
+    var k: usize = 0
+    while k < LONGEST_TEXT {
+        if !bytesOf(f, p.root, p.offset + @intCast(i64, k), 1, &byte) { return false }
+        if byte[0] == 0 {
+            length.* = @intCast(u64, k)
+            return true
+        }
+        k += 1
+    }
+    return false
+}
+
+// The node memcpy or memzero.
+fn whole(c: *Calls, op: u16, to: u32, from: u32, bytes: u64) -> void {
+    const f = c.*.f
+    const id = ir.add(f, c.*.block, c.*.at, op, ops.T_NONE, to, from, @intCast(u32, bytes))
+    f.*.nodes[id].aux = ir.addMem(f, 0, 0, if op == ops.MEMCPY { 8 } else { 1 }, 0, ir.CLS_WORLD)
+    f.*.mems[f.*.nodes[id].aux].cls = alias.classOf(f, id)
+}
+
+fn copy(c: *Calls, to: u32, from: u32, bytes: u64) -> void {
+    const f = c.*.f
+    if isWord(bytes) {
+        store(c, to, 0, bytes, load(c, from, 0, bytes))
+        return
+    }
+    whole(c, ops.MEMCPY, to, from, bytes)
+}
+
+fn move(c: *Calls, to: u32, from: u32, bytes: u64) -> void {
+    var values: [5]u32 = undefined
+    var k: u64 = 0
+    while true {
+        const p = piece(bytes, k)
+        if p.1 == 0 { break }
+        values[@intCast(usize, k)] = load(c, from, p.0, p.1)
+        k += 1
+    }
+    const count = k
+    k = 0
+    while k < count {
+        const p = piece(bytes, k)
+        store(c, to, p.0, p.1, values[@intCast(usize, k)])
+        k += 1
+    }
+}
+
+fn fill(c: *Calls, to: u32, value: u32, bytes: u64) -> void {
+    const f = c.*.f
+    var pattern = NONE32
+    var known: u64 = 0
+    const isConst = f.*.nodes[value].op == ops.CONST
+    if isConst {
+        known = (ir.constBits(f, value) & 255) *% ONES
+    } else if bytes == 1 {
+        pattern = value
+    } else {
+        pattern = make(c, ops.MUL, make(c, ops.AND, value, konst(c, 255)), konst(c, ONES))
+    }
+    var k: u64 = 0
+    while true {
+        const p = piece(bytes, k)
+        if p.1 == 0 { return }
+        const word = if isConst { konst(c, if p.1 == 8 { known } else { known & ((@intCast(u64, 1) << @intCast(u6, p.1 * 8)) - 1) }) } else { pattern }
+        store(c, to, p.0, p.1, word)
+        k += 1
+    }
+}
+
+// Whether every reader of the int asks only whether it is 0 (through
+// its extensions, `depth` of them).
+fn onlyZeroAsked(f: *ir.Func, u: *uses.Uses, id: u32, depth: u32) -> bool {
+    var k: u32 = 0
+    while k < uses.count(u, id) {
+        const user = uses.at(u, id, k)
+        const n = &f.*.nodes[user]
+        if n.*.op == ops.SEXT32 || n.*.op == ops.ZEXT32 {
+            if depth == 0 || !onlyZeroAsked(f, u, user, depth - 1) { return false }
+            k += 1
+            continue
+        }
+        if n.*.op == ops.ICMP && (n.*.flags == ops.P_EQ || n.*.flags == ops.P_NE) {
+            const other = if ir.resolve(f, n.*.a) == id { ir.resolve(f, n.*.b) } else { ir.resolve(f, n.*.a) }
+            if f.*.nodes[other].op != ops.CONST || ir.constBits(f, other) != 0 { return false }
+        } else if !(n.*.op == ops.BRIF && ir.resolve(f, n.*.a) == id) {
+            return false
+        }
+        k += 1
+    }
+    return true
+}
+
+// 0 when the bytes are equal, else something else.
+fn difference(c: *Calls, a: u32, b: u32, bytes: u64) -> u32 {
+    var all = NONE32
+    var k: u64 = 0
+    while true {
+        const p = piece(bytes, k)
+        if p.1 == 0 { return all }
+        const one = make(c, ops.XOR, load(c, a, p.0, p.1), load(c, b, p.0, p.1))
+        all = if all == NONE32 { one } else { make(c, ops.OR, all, one) }
+        k += 1
+    }
+    return all
+}
+
+// The call in place `id` made of nodes: the value its readers read
+// instead (NONE32: they read none), or false: it stays.
+fn replace(c: *Calls, u: *uses.Uses, which: u8, args: *const [3]u32, value: *u32) -> bool {
+    const f = c.*.f
+    value.* = NONE32
+    if which == L_STRLEN {
+        var length: u64 = 0
+        if !textLength(f, args.*[0], &length) { return false }
+        value.* = konst(c, length)
+        return true
+    }
+    const size = if which == L_BZERO { args.*[1] } else { args.*[2] }
+    if f.*.nodes[size].op != ops.CONST { return false }
+    const bytes = ir.constBits(f, size)
+    if which == L_MEMCMP || which == L_BCMP {
+        if bytes == 0 || args.*[0] == args.*[1] {
+            value.* = konst(c, 0)
+            return true
+        }
+        if bytes == 1 {
+            value.* = make(c, ops.SUB, load(c, args.*[0], 0, 1), load(c, args.*[1], 0, 1))
+            return true
+        }
+        if bytes > COMPARE_LIMIT || !onlyZeroAsked(f, u, c.*.at, 3) { return false }
+        // (0 or 1: what an int's extensions leave as it is.)
+        const found = difference(c, args.*[0], args.*[1], bytes)
+        value.* = make(c, ops.ICMP, found, konst(c, 0))
+        f.*.nodes[value.*].flags = ops.P_NE
+        return true
+    }
+    if which != L_BZERO { value.* = args.*[0] }
+    if bytes == 0 { return true }
+    if which == L_BZERO || which == L_MEMSET {
+        const zero = which == L_BZERO || (f.*.nodes[args.*[1]].op == ops.CONST && ir.constBits(f, args.*[1]) & 255 == 0)
+        if zero && !isWord(bytes) {
+            if bytes > ZERO_LIMIT { return false }
+            whole(c, ops.MEMZERO, args.*[0], NONE32, bytes)
+            return true
+        }
+        if bytes > FILL_LIMIT { return false }
+        fill(c, args.*[0], if zero { konst(c, 0) } else { args.*[1] }, bytes)
+        return true
+    }
+    if which == L_MEMCPY || apart(f, args.*[0], args.*[1]) {
+        if bytes > COPY_LIMIT { return false }
+        copy(c, args.*[0], args.*[1], bytes)
+        return true
+    }
+    if bytes > MOVE_LIMIT { return false }
+    move(c, args.*[0], args.*[1], bytes)
+    return true
+}
+
+// Nothing of the block is reached behind the call `id`: a trap.
+fn endAt(f: *ir.Func, id: u32) -> void {
+    const block = f.*.nodes[id].block
+    const count = ir.succCount(f, block)
+    var index: u32 = 0
+    while index < count {
+        cfg.removeEdge(f, block, index)
+        index += 1
+    }
+    var at = f.*.nodes[id].next
+    while at != NONE32 {
+        const next = f.*.nodes[at].next
+        ir.unlink(f, at)
+        at = next
+    }
+    const trap = ir.add(f, block, NONE32, ops.TRAP, ops.T_NONE, 0, NONE32, NONE32)
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    const s = f.*.session
+    if !s.*.config.knowsCallees || f.*.callCount == 0 { return 0 }
+    var u: *uses.Uses = undefined
+    var have = false
+    var changed: u32 = 0
+    var cut = false
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD != 0 {
+            b += 1
+            continue
+        }
+        var at = f.*.blocks[b].first
+        while at != NONE32 {
+            const id = at
+            at = f.*.nodes[at].next
+            if f.*.nodes[id].op != ops.CALL { continue }
+            var bits: u32 = 0
+            const which = calledBy(f, &f.*.calls[f.*.nodes[id].aux], &bits)
+            if bits & client.CALLEE_NORETURN != 0 && f.*.calls[f.*.nodes[id].aux].flags & ir.C_NORETURN == 0 && s.*.fuel > 0 {
+                s.*.fuel -= 1
+                changed += 1
+                cut = true
+                f.*.calls[f.*.nodes[id].aux].flags |= ir.C_NORETURN | ir.C_COLD
+                endAt(f, id)
+                break
+            }
+            if which == L_NONE { continue }
+            const record = &f.*.calls[f.*.nodes[id].aux]
+            if which == L_STRLEN || which == L_MEMCMP || which == L_BCMP || which == L_READS { record.*.effects = ops.E_READ }
+            if which == L_READS || s.*.fuel == 0 { continue }
+            var args: [3]u32 = undefined
+            var k: u32 = 0
+            while k < record.*.argCount {
+                args[@intCast(usize, k)] = ir.resolve(f, f.*.lists[record.*.args + k])
+                k += 1
+            }
+            if !have {
+                alias.refresh(f)
+                u = uses.build(f)
+                have = true
+            }
+            var c = Calls.{ .f = f, .at = id, .block = b }
+            var value = NONE32
+            if !replace(&c, u, which, &args, &value) { continue }
+            s.*.fuel -= 1
+            changed += 1
+            if value == NONE32 { ir.unlink(f, id) } else { ir.forward(f, id, value) }
+        }
+        b += 1
+    }
+    if changed != 0 {
+        f.*.valid = 0
+        if cut { const gone = clean.unreachable(f) }
+        ir.sweep(f)
+        // (An object whose address only such a call had is the
+        // function's own now.)
+        alias.refresh(f)
+    }
+    return changed
+}

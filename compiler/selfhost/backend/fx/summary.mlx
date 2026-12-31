@@ -14,16 +14,19 @@ const ir = @import("./ir.mlx")
 const ops = @import("./ops.mlx")
 const cfg = @import("./cfg.mlx")
 const uses = @import("./uses.mlx")
+const alias = @import("./alias.mlx")
 const client = @import("./client.mlx")
 const mem = @import("../../../../std/bootstrap/mem.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
 // The largest body kept, in weighted nodes; one the front end marked
-// always_inline may be this large.
-pub const KEEP_SIZE: u32 = 400
+// always_inline may be larger. (Far beyond what the inliner takes: with
+// the fast back end's own machine code a kept body is also what the
+// function's code is made of, instead of lowering it again.)
+pub const KEEP_SIZE: u32 = 1500
 pub const KEEP_ALWAYS_SIZE: u32 = 4000
-const KEEP_BYTES: usize = 48 * 1024 * 1024
+const KEEP_BYTES: usize = 192 * 1024 * 1024
 
 // A call's place in the bodies inlined around it (Call.site): NONE32
 // for a call of the function's own text, else a record of two words in
@@ -32,12 +35,14 @@ const KEEP_BYTES: usize = 48 * 1024 * 1024
 pub const SITE_WORDS: u32 = 2
 
 // The maps of one copy (copyBody): per node, block and symbol of the
-// source its copy (NONE32: none), the number the source's object 0 got,
-// and what every copied call's place continues (`site`).
+// source its copy (NONE32: none), per object too (a dead one has none
+// until something names it), the first number the objects got, and what
+// every copied call's place continues (`site`).
 pub const Copy = struct {
     nodes: [*]u32
     blocks: [*]u32
     syms: [*]u32
+    objects: [*]u32
     objectBase: u32
     site: u32
     // Added to the place of every O_FRAME object.
@@ -96,6 +101,27 @@ fn siteFor(dst: *ir.Func, src: *ir.Func, c: *Copy, site: u32) -> u32 {
     return record
 }
 
+// The object of dst that is src's object `o` (made now if it has none).
+pub fn objectFor(dst: *ir.Func, src: *ir.Func, c: *Copy, o: u32) -> u32 {
+    if c.*.objects[o] != NONE32 { return c.*.objects[o] }
+    const from = src.*.objects[o]
+    const made = ir.newObject(dst, from.bytes, from.alignment)
+    c.*.objects[o] = made
+    const object = &dst.*.objects[made]
+    object.*.flags = from.flags
+    object.*.fixed = if from.flags & ir.O_FRAME != 0 { from.fixed + c.*.frameShift } else { from.fixed }
+    object.*.cls = if from.cls >= ir.CLS_OBJECT { classFor(dst, src, c, from.cls) } else { from.cls }
+    object.*.lirAlign = from.lirAlign
+    object.*.lirBytes = from.lirBytes
+    object.*.words = from.words
+    return made
+}
+
+fn classFor(dst: *ir.Func, src: *ir.Func, c: *Copy, cls: u32) -> u32 {
+    if cls < ir.CLS_OBJECT { return cls }
+    return ir.CLS_OBJECT + objectFor(dst, src, c, cls - ir.CLS_OBJECT)
+}
+
 fn mapped(src: *ir.Func, c: *Copy, value: u32) -> u32 {
     if value == NONE32 { return NONE32 }
     const to = c.*.nodes[ir.resolve(src, value)]
@@ -133,6 +159,7 @@ pub fn copyBody(dst: *ir.Func, src: *ir.Func, c: *Copy) -> void {
         c.*.nodes = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, src.*.nodeCount) + 1) * 4, 4))
         c.*.blocks = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, src.*.blockCount) + 1) * 4, 4))
         c.*.syms = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, src.*.symCount) + 1) * 4, 4))
+        c.*.objects = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, src.*.objectCount) + 1) * 4, 4))
     }
     c.*.bad = false
     var k: u32 = 0
@@ -145,20 +172,17 @@ pub fn copyBody(dst: *ir.Func, src: *ir.Func, c: *Copy) -> void {
         c.*.syms[k] = NONE32
         k += 1
     }
-    // The objects.
+    // The objects something may still name.
     c.*.objectBase = dst.*.objectCount
-    var o: u32 = 0
-    while o < src.*.objectCount {
-        const from = src.*.objects[o]
-        const made = ir.newObject(dst, from.bytes, from.alignment)
-        const object = &dst.*.objects[made]
-        object.*.flags = from.flags
-        object.*.fixed = if from.flags & ir.O_FRAME != 0 { from.fixed + c.*.frameShift } else { from.fixed }
-        object.*.cls = if from.cls >= ir.CLS_OBJECT { from.cls + c.*.objectBase } else { from.cls }
-        object.*.lirAlign = from.lirAlign
-        object.*.lirBytes = from.lirBytes
-        object.*.words = from.words
-        o += 1
+    k = 0
+    while k < src.*.objectCount {
+        c.*.objects[k] = NONE32
+        k += 1
+    }
+    k = 0
+    while k < src.*.objectCount {
+        if src.*.objects[k].flags & ir.O_DEAD == 0 { const object = objectFor(dst, src, c, k) }
+        k += 1
     }
     // The blocks, then their nodes as they are (operands still src's).
     const saved_source = dst.*.currentSource
@@ -171,7 +195,7 @@ pub fn copyBody(dst: *ir.Func, src: *ir.Func, c: *Copy) -> void {
             c.*.blocks[b] = made
             dst.*.blocks[made].freq = src.*.blocks[b].freq
             dst.*.blocks[made].depth = src.*.blocks[b].depth
-            dst.*.blocks[made].flags = src.*.blocks[b].flags & ir.B_COLD
+            dst.*.blocks[made].flags = src.*.blocks[b].flags & (ir.B_COLD | ir.B_RARE)
         }
         b += 1
     }
@@ -185,6 +209,9 @@ pub fn copyBody(dst: *ir.Func, src: *ir.Func, c: *Copy) -> void {
                 dst.*.nodes[id].flags = from.flags
                 dst.*.nodes[id].aux = from.aux
                 dst.*.origins[id] = src.*.origins[at]
+                // (The functions of Mlx are one LIR: a copied node is still
+                // its own line's, in the copy that stands for the call.)
+                if src.*.abi == client.ABI_MLX { dst.*.sources[id] = ir.placed(dst.*.session, src.*.sources[at], c.*.source) }
                 if from.op == ops.PHI {
                     const count = src.*.blocks[b].predCount
                     const capacity = if count < 2 { 2 } else { count }
@@ -227,14 +254,14 @@ pub fn copyBody(dst: *ir.Func, src: *ir.Func, c: *Copy) -> void {
                 var a = from.a
                 var bb = from.b
                 var cc = from.c
-                if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT { a = mapped(src, c, a) } else if ka == ops.K_BLOCK { a = c.*.blocks[a] } else if ka == ops.K_OBJECT { a = a + c.*.objectBase } else if ka == ops.K_SYM { a = symbolFor(dst, src, c, a) }
-                if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT { bb = mapped(src, c, bb) } else if kb == ops.K_BLOCK { bb = c.*.blocks[bb] } else if kb == ops.K_OBJECT { bb = bb + c.*.objectBase } else if kb == ops.K_SYM { bb = symbolFor(dst, src, c, bb) }
-                if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT { cc = mapped(src, c, cc) } else if kc == ops.K_BLOCK { cc = c.*.blocks[cc] } else if kc == ops.K_OBJECT { cc = cc + c.*.objectBase } else if kc == ops.K_SYM { cc = symbolFor(dst, src, c, cc) }
+                if ka == ops.K_VALUE || ka == ops.K_VALUE_OPT { a = mapped(src, c, a) } else if ka == ops.K_BLOCK { a = c.*.blocks[a] } else if ka == ops.K_OBJECT { a = objectFor(dst, src, c, a) } else if ka == ops.K_SYM { a = symbolFor(dst, src, c, a) }
+                if kb == ops.K_VALUE || kb == ops.K_VALUE_OPT { bb = mapped(src, c, bb) } else if kb == ops.K_BLOCK { bb = c.*.blocks[bb] } else if kb == ops.K_OBJECT { bb = objectFor(dst, src, c, bb) } else if kb == ops.K_SYM { bb = symbolFor(dst, src, c, bb) }
+                if kc == ops.K_VALUE || kc == ops.K_VALUE_OPT { cc = mapped(src, c, cc) } else if kc == ops.K_BLOCK { cc = c.*.blocks[cc] } else if kc == ops.K_OBJECT { cc = objectFor(dst, src, c, cc) } else if kc == ops.K_SYM { cc = symbolFor(dst, src, c, cc) }
                 const aux = ops.auxKind(info)
                 var new_aux = from.aux
                 if aux == ops.AUX_MEM {
                     const m = src.*.mems[from.aux]
-                    new_aux = ir.addMem(dst, m.disp, m.scale, m.bytes, m.flags, if m.cls >= ir.CLS_OBJECT { m.cls + c.*.objectBase } else { m.cls })
+                    new_aux = ir.addMem(dst, m.disp, m.scale, m.bytes, m.flags, classFor(dst, src, c, m.cls))
                 } else if aux == ops.AUX_CALL {
                     const record = src.*.calls[from.aux]
                     new_aux = ir.addCall(dst, symbolFor(dst, src, c, record.sym), record.argCount)
@@ -244,6 +271,7 @@ pub fn copyBody(dst: *ir.Func, src: *ir.Func, c: *Copy) -> void {
                     made.*.flags = record.flags
                     made.*.ret0 = record.ret0
                     made.*.ret1 = record.ret1
+                    made.*.words = record.words
                     made.*.retBits = record.retBits
                     made.*.retSigned = record.retSigned
                     made.*.lirFlags = record.lirFlags
@@ -302,13 +330,19 @@ pub fn copyBody(dst: *ir.Func, src: *ir.Func, c: *Copy) -> void {
 
 // A node's weight in a body's size (design 5.2).
 pub fn weight(op: u16) -> u32 {
-    if op == ops.CONST || op == ops.PHI || op == ops.PARAM || op == ops.GADDR || op == ops.OADDR || op == ops.PROJ || op == ops.KEEPALIVE || op == ops.OBJLIVE || op == ops.OBJDEAD || op == ops.BARRIER || op == ops.FWD { return 0 }
+    if op == ops.CONST || op == ops.VCONST || op == ops.PHI || op == ops.PARAM || op == ops.GADDR || op == ops.OADDR || op == ops.PROJ || op == ops.KEEPALIVE || op == ops.OBJLIVE || op == ops.OBJDEAD || op == ops.BARRIER || op == ops.FWD { return 0 }
     // (A jump is laid out away; an extension is part of its operand's
     // instruction more often than not.)
     if op == ops.BR { return 0 }
-    if op == ops.CALL { return 3 }
+    if op == ops.CALL { return 0 }
     if op == ops.MEMCPY || op == ops.MEMZERO || op == ops.SWITCH { return 4 }
     return 1
+}
+
+// A call's: itself, the use of its result, and an argument put in its
+// register each (what a site saves, too, when the body takes its place).
+pub fn callWeight(f: *ir.Func, call: u32) -> u32 {
+    return 2 + f.*.calls[f.*.nodes[call].aux].argCount
 }
 
 // The weighted size of f's linked nodes.
@@ -320,6 +354,7 @@ pub fn size(f: *ir.Func) -> u32 {
             var at = f.*.blocks[b].first
             while at != NONE32 {
                 total += weight(f.*.nodes[at].op)
+                if f.*.nodes[at].op == ops.CALL { total += callWeight(f, at) }
                 at = f.*.nodes[at].next
             }
         }
@@ -337,14 +372,34 @@ pub fn view(body: usize) -> *ir.Func {
 
 fn align8(value: usize) -> usize { return (value + 7) & ~@intCast(usize, 7) }
 
+// The bytes of the one piece a compact function takes.
+fn pieceBytes(g: *ir.Func) -> usize {
+    const nodes = align8(@intCast(usize, g.*.nodeCount) * @sizeOf(ir.Node)) + align8(@intCast(usize, g.*.nodeCount) * 4) * 2
+    const blocks = align8(@intCast(usize, g.*.blockCount) * @sizeOf(ir.Block)) + align8(@intCast(usize, g.*.edgeCount) * 4)
+    const records = align8(@intCast(usize, g.*.listCount) * 4) + align8(@intCast(usize, g.*.memCount) * @sizeOf(ir.Mem)) + align8(@intCast(usize, g.*.callCount) * @sizeOf(ir.Call))
+    return align8(@sizeOf(ir.Func)) + nodes + blocks + records + align8(@intCast(usize, g.*.objectCount) * @sizeOf(ir.Object)) + align8(@intCast(usize, g.*.symCount) * @sizeOf(ir.Sym)) + 16
+}
+
+// A kept body given back to the allocator: nobody asks for it again.
+pub fn forget(s: *ir.Session, body: usize) -> void {
+    const kept = view(body)
+    const total = pieceBytes(kept)
+    s.*.keepTop -= total
+    unsafe { s.*.allocator.free(@ptrFromInt([*]u8, body), total, 16) }
+}
+
 // f's body as a summary: its address, 0 for none (a body that cannot
 // stand in another function, or too large, or the room is used up).
 pub fn keepSummary(s: *ir.Session, f: *ir.Func) -> usize {
     if !copyable(f) { return 0 }
     var o: u32 = 0
     while o < f.*.objectCount {
-        // (A parameter passed in memory lies in the caller's frame.)
-        if f.*.objects[o].flags & ir.O_INCOMING != 0 && f.*.objects[o].flags & ir.O_DEAD == 0 { return 0 }
+        // (A parameter passed in memory lies in the caller's frame: the
+        // inliner makes it an object written from the call's words, when
+        // its bytes are known and it is among the arguments, not the
+        // return address or the saved rbp below them.)
+        const object = &f.*.objects[o]
+        if object.*.flags & (ir.O_INCOMING | ir.O_DEAD) == ir.O_INCOMING && (object.*.lirBytes == 0xFFFFFFFFFFFFFFFF || object.*.fixed > -16 || object.*.bytes > 65536) { return 0 }
         o += 1
     }
     const limit = if f.*.flags & ir.F_ALWAYS != 0 { KEEP_ALWAYS_SIZE } else { KEEP_SIZE }
@@ -368,6 +423,7 @@ pub fn keepSummary(s: *ir.Session, f: *ir.Func) -> usize {
     g.*.flags = f.*.flags
     g.*.ret0 = f.*.ret0
     g.*.ret1 = f.*.ret1
+    g.*.retBits = f.*.retBits
     g.*.client = f.*.client
     g.*.retType = f.*.retType
     g.*.lirLabelFlags = f.*.lirLabelFlags
@@ -397,7 +453,7 @@ pub fn keepSummary(s: *ir.Session, f: *ir.Func) -> usize {
     const call_bytes = @intCast(usize, g.*.callCount) * @sizeOf(ir.Call)
     const object_bytes = @intCast(usize, g.*.objectCount) * @sizeOf(ir.Object)
     const sym_bytes = @intCast(usize, g.*.symCount) * @sizeOf(ir.Sym)
-    const total = align8(@sizeOf(ir.Func)) + align8(node_bytes) + align8(word_bytes) * 2 + align8(block_bytes) + align8(edge_bytes) + align8(list_bytes) + align8(mem_bytes) + align8(call_bytes) + align8(object_bytes) + align8(sym_bytes) + 16
+    const total = pieceBytes(g)
     if s.*.keepTop + total > cap {
         ir.release(s, m)
         return 0
@@ -466,10 +522,19 @@ pub fn keepSummary(s: *ir.Session, f: *ir.Func) -> usize {
 // A Func made of a summary again (in the bump region). Only for a word
 // keepSummary gave that is not 0.
 pub fn fromSummary(s: *ir.Session, body: usize) -> *ir.Func {
-    const kept = view(body)
-    const f = ir.clone(kept)
-    f.*.session = s
-    return f
+    // (The kept arrays are as long as what is in them, some empty: the
+    // copy gets room to grow, which doubles what there is.)
+    var kept = view(body).*
+    kept.session = s
+    kept.nodeCap = kept.nodeCount + kept.nodeCount / 2 + 16
+    kept.blockCap = kept.blockCount + 16
+    kept.edgeCap = kept.edgeCount + 64
+    kept.listCap = kept.listCount + 64
+    kept.memCap = kept.memCount + 16
+    kept.callCap = kept.callCount + 8
+    kept.objectCap = kept.objectCount + 8
+    kept.symCap = kept.symCount + 8
+    return ir.clone(&kept)
 }
 
 // How far below rbp f's frame reaches: what the front end said, at
@@ -523,14 +588,147 @@ fn paramUse(f: *ir.Func, u: *uses.Uses, v: u32, depth: u32, bits: *u8) -> bool {
     return plain
 }
 
+// What becomes of the address the value `v` is, or is computed from it
+// (client.P_LENT, P_BACK): 0 when anything may keep it.
+fn lending(f: *ir.Func, u: *uses.Uses, v: u32, depth: u32) -> u8 {
+    var back: u8 = 0
+    var k: u32 = 0
+    const count = uses.count(u, v)
+    while k < count {
+        const user = uses.at(u, v, k)
+        const n = &f.*.nodes[user]
+        const op = n.*.op
+        k += 1
+        // (Compared, or whether it is null.)
+        if op == ops.ICMP || op == ops.BRIF { continue }
+        if op == ops.RET {
+            back = client.P_BACK
+            continue
+        }
+        // (An address is the first operand of what goes through it.)
+        var place: u32 = NONE32
+        var twice = false
+        const operands = ir.valueCount(f, user)
+        var j: u32 = 0
+        while j < operands {
+            const operand = ir.value(f, user, j)
+            if operand != NONE32 && ir.resolve(f, operand) == v {
+                if place != NONE32 { twice = true }
+                place = j
+            }
+            j += 1
+        }
+        if op == ops.MEMCPY { continue }
+        if op == ops.CALL {
+            const record = &f.*.calls[n.*.aux]
+            if record.*.sym == NONE32 && ir.resolve(f, n.*.a) == v { return 0 }
+            j = 0
+            while j < record.*.argCount {
+                if ir.resolve(f, f.*.lists[record.*.args + j]) == v {
+                    const how = lent(f, user, j)
+                    if how == KEPT { return 0 }
+                    if how == GIVEN_BACK {
+                        if depth >= 4 || n.*.ty != ops.T_I64 { return 0 }
+                        const through = lending(f, u, user, depth + 1)
+                        if through == 0 { return 0 }
+                        back |= through & client.P_BACK
+                    }
+                }
+                j += 1
+            }
+            continue
+        }
+        if twice || place != 0 { return 0 }
+        if op == ops.LOAD || op == ops.STORE || op == ops.MEMZERO { continue }
+        if (op == ops.ADD || op == ops.SUB) && depth < 4 {
+            const through = lending(f, u, user, depth + 1)
+            if through == 0 { return 0 }
+            back |= through & client.P_BACK
+            continue
+        }
+        return 0
+    }
+    return client.P_LENT | back
+}
+
+// What the callee of `call` does with the address that is argument
+// `arg`: KEPT (or not known), LENT until it is done, or GIVEN_BACK: lent,
+// and its result may be the address.
+pub const KEPT: u8 = 0
+pub const LENT: u8 = 1
+pub const GIVEN_BACK: u8 = 2
+
+pub fn lent(f: *ir.Func, call: u32, arg: u32) -> u8 {
+    const record = &f.*.calls[f.*.nodes[call].aux]
+    if record.*.sym == NONE32 { return KEPT }
+    const sym = &f.*.syms[record.*.sym]
+    if sym.*.kind != ir.SYM_FUNC { return KEPT }
+    return lentTo(f, call, arg, sym.*.client)
+}
+
+// The same when the function `callee` of the client's is what is called.
+pub fn lentTo(f: *ir.Func, call: u32, arg: u32, callee: usize) -> u8 {
+    const s = f.*.session
+    const record = &f.*.calls[f.*.nodes[call].aux]
+    if callee == 0 { return KEPT }
+    // (Its number among the arguments of its class; one on the stack is
+    // read there by the callee.)
+    var ints: u32 = 0
+    var k: u32 = 0
+    while k <= arg {
+        const ty = f.*.nodes[ir.resolve(f, f.*.lists[record.*.args + k])].ty
+        if ty != ops.T_F32 && ty != ops.T_F64 { ints += 1 } else if k == arg { return KEPT }
+        k += 1
+    }
+    if ints > 6 { return KEPT }
+    var sum: client.Summary = undefined
+    sum.body = 0
+    if s.*.client.summary(s.*.client.context, callee, &sum) != client.SUMMARY_BODY || sum.body == 0 { return KEPT }
+    const src = view(sum.body)
+    if src.*.abi != record.*.abi { return KEPT }
+    var p: u32 = 0
+    while p < src.*.paramCount {
+        const param = &src.*.nodes[ir.resolve(src, src.*.lists[src.*.params + p])]
+        if param.*.flags != 2 && param.*.a == ints - 1 {
+            if p >= 8 || sum.paramUses[p] & client.P_LENT == 0 { return KEPT }
+            return if sum.paramUses[p] & client.P_BACK != 0 { GIVEN_BACK } else { LENT }
+        }
+        p += 1
+    }
+    // (A parameter the body does not have is not read.)
+    return LENT
+}
+
+// Whether the node may do more than read what others see (S_READS).
+fn changes(f: *ir.Func, id: u32) -> bool {
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    if op == ops.CALL {
+        // (Of itself: what the rest of it does.)
+        const sym = f.*.calls[n.*.aux].sym
+        if sym != NONE32 && f.*.client != 0 && f.*.syms[sym].client == f.*.client { return false }
+        return f.*.calls[n.*.aux].effects & (ops.E_WRITE | ops.E_ORDERED) != 0
+    }
+    if op == ops.STORE || op == ops.MEMCPY || op == ops.MEMZERO { return alias.classOf(f, id) < ir.CLS_OBJECT }
+    if op == ops.OBJLIVE || op == ops.OBJDEAD || op == ops.RETWORD || op == ops.KEEPALIVE { return false }
+    if op == ops.MREAD { return n.*.a == ops.MR_CYCLES || n.*.a == ops.MR_THREAD }
+    return ops.effects(ir.infoOf(f, id)) & (ops.E_WRITE | ops.E_ORDERED) != 0
+}
+
 // What a caller's cost model asks of f: its size, flags, effects and
 // how it uses each of its first eight parameters. (out.body is not
 // touched.)
 pub fn describe(f: *ir.Func, out: *client.Summary) -> void {
     const s = f.*.session
     out.*.size = size(f)
-    var flags: u32 = client.S_LEAF | client.S_LOOP_FREE
+    var flags: u32 = client.S_LEAF | client.S_LOOP_FREE | client.S_STAYS
+    const reads = f.*.abi == client.ABI_MLX
+    if reads {
+        flags |= client.S_READS
+        alias.refresh(f)
+    }
     var effects: u32 = 0
+    var frame = false
     const m = ir.mark(s)
     f.*.valid = 0
     cfg.rpo(f)
@@ -541,6 +739,9 @@ pub fn describe(f: *ir.Func, out: *client.Summary) -> void {
             while at != NONE32 {
                 const n = &f.*.nodes[at]
                 effects |= ops.effects(s.*.info[n.*.op])
+                if n.*.op == ops.RET { flags &= ~client.S_STAYS }
+                if n.*.op == ops.MREAD && n.*.a == ops.MR_FRAME { frame = true }
+                if reads && changes(f, at) { flags &= ~client.S_READS }
                 if n.*.op == ops.CALL {
                     flags &= ~client.S_LEAF
                     effects |= f.*.calls[n.*.aux].effects
@@ -558,15 +759,25 @@ pub fn describe(f: *ir.Func, out: *client.Summary) -> void {
         }
         b += 1
     }
+    out.*.stackBytes = 0
     var o: u32 = 0
     while o < f.*.objectCount {
-        if f.*.objects[o].flags & ir.O_INCOMING != 0 && f.*.objects[o].flags & ir.O_DEAD == 0 { flags |= client.S_INCOMING | client.S_NOINLINE }
+        const object = &f.*.objects[o]
+        // (Parameters on the stack, named here or not, and a function that
+        // asks for its frame's address: it can read them there. Above the
+        // frame of a caller stand the caller's.)
+        if frame && object.*.flags & ir.O_INCOMING != 0 { flags |= client.S_NOINLINE }
+        if object.*.flags & (ir.O_INCOMING | ir.O_DEAD) == ir.O_INCOMING {
+            const reach = @intCast(u32, 0 - object.*.fixed - 16) + object.*.bytes
+            if (reach + 7) & ~@intCast(u32, 7) > out.*.stackBytes { out.*.stackBytes = (reach + 7) & ~@intCast(u32, 7) }
+        }
         o += 1
     }
     if f.*.flags & ir.F_NOINLINE != 0 { flags |= client.S_NOINLINE }
     if f.*.flags & ir.F_ALWAYS != 0 { flags |= client.S_ALWAYS }
     if f.*.flags & ir.F_COLD != 0 { flags |= client.S_COLD }
     if f.*.flags & ir.F_INLINE_DECLARED != 0 { flags |= client.S_DECLARED_INLINE }
+    if f.*.flags & ir.F_ONCE != 0 { flags |= client.S_ONCE }
     out.*.flags = flags
     out.*.effects = effects
     const u = uses.build(f)
@@ -578,6 +789,7 @@ pub fn describe(f: *ir.Func, out: *client.Summary) -> void {
             const plain = paramUse(f, u, ir.resolve(f, f.*.lists[f.*.params + @intCast(u32, k)]), 0, &bits)
             // (Another use besides: the address is not only an address.)
             if !plain { bits &= ~client.P_ADDRESS }
+            bits |= lending(f, u, ir.resolve(f, f.*.lists[f.*.params + @intCast(u32, k)]), 0)
             out.*.paramUses[k] = bits
         }
         k += 1

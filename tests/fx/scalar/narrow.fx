@@ -106,3 +106,43 @@ b1:
 b2:
   ret v6
 }
+func @half_word sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = load.8 v1 + 0 !w
+  v3: i64 = const -4294967296
+  v4: i64 = and v2, v3
+  v5: i64 = load.4 v1 + 8 !w
+  v6: i64 = or v4, v5
+  v7: f32 = bitcast v6
+  store.4 v0 + 0, v7 !w
+  ret v0
+}
+func @whole_word sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = load.8 v1 + 0 !w
+  v3: i64 = const -4294967296
+  v4: i64 = and v2, v3
+  v5: i64 = load.4 v1 + 8 !w
+  v6: i64 = or v4, v5
+  v7: f64 = bitcast v6
+  store.8 v0 + 0, v7 !w
+  ret v0
+}
+func @lanes_read sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: v128 = load.16 v0 + 0 !w
+  v3: i64 = zext16 v1
+  v4: v128 = vinsert v2, v3, 3, 2
+  v5: v128 = vinsert v4, v3, 1, 4
+  v6: i64 = zext8 v1
+  v7: v128 = vsplat v6, 1
+  v8: v128 = vop paddb v5, v7
+  store.16 v0 + 0, v8 !w
+  ret v0
+}

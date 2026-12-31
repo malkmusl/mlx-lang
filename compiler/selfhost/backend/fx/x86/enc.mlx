@@ -10,7 +10,9 @@
 // row takes memory) is encoded as that memory operand.
 const ir = @import("../ir.mlx")
 const mir = @import("../mir.mlx")
+const ops = @import("../ops.mlx")
 const insts = @import("./insts.mlx")
+const vops = @import("../vops.mlx")
 const frame = @import("./frame.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
@@ -19,6 +21,11 @@ pub const FIX_NONE: u8 = 0
 pub const FIX_BLOCK: u8 = 1
 pub const FIX_CALL: u8 = 2
 pub const FIX_LEA: u8 = 3
+// A symbol's place read, written or taken rip-relative: fixAddend bytes
+// behind it, counted from the end of the instruction (Out.length).
+pub const FIX_SYM: u8 = 4
+// mlx4's: a jcc's to a trap of the cold end (fixTarget: its reason).
+pub const FIX_TRAP: u8 = 5
 
 pub const DONE: u8 = 0
 // The client's code, or the old encoder's: the emitter's.
@@ -33,6 +40,7 @@ pub const Out = struct {
     // symbol of the Func).
     fixAt: u32
     fixTarget: u32
+    fixAddend: i32
 }
 
 // What the encoding needs of the frame.
@@ -53,11 +61,16 @@ const P_IMM: u8 = 3
 const P_BLOCK: u8 = 4
 const P_SYM: u8 = 5
 
+// P.base: none, the index and the displacement alone.
+const NO_BASE: u32 = 64
+
 const P = struct {
     kind: u8
     scale: u8
     reg: u32
     base: u32
+    // P_MEM: a symbol's data (NONE32: none).
+    sym: u32
     index: u32
     disp: i32
     imm: u32
@@ -75,6 +88,7 @@ fn parse(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locations: 
         p.*.scale = 0
         p.*.reg = 0
         p.*.base = 5
+        p.*.sym = NONE32
         p.*.index = NONE32
         p.*.disp = 0
         p.*.imm = 0
@@ -89,6 +103,10 @@ fn parse(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locations: 
                 disp += @intCast(i64, e.*.places[mir.payloadOf(word)])
             } else if kind == mir.K_SLOT {
                 disp += @intCast(i64, frame.slotPlace(e.*.saved, e.*.client, mir.payloadOf(word)))
+            } else if kind == mir.K_SYM {
+                p.*.sym = mir.payloadOf(word)
+            } else if kind == mir.K_NONE {
+                p.*.base = NO_BASE
             }
             if mir.kindOf(words[i + 1]) == mir.K_REG {
                 p.*.index = locations[i + 1]
@@ -156,6 +174,23 @@ fn modrm(o: *Out, field: u32, p: *const P) -> void {
     }
     const base = p.*.base & 7
     const disp = @bitCast(u32, p.*.disp)
+    if p.*.sym != NONE32 {
+        // [rip + rel32]
+        b(o, r | 5)
+        o.*.fix = FIX_SYM
+        o.*.fixAt = o.*.length
+        o.*.fixTarget = p.*.sym
+        o.*.fixAddend = p.*.disp
+        imm32(o, 0)
+        return
+    }
+    if p.*.base == NO_BASE {
+        b(o, r | 4)
+        const alone: u32 = if p.*.index == NONE32 { 4 } else { p.*.index & 7 }
+        b(o, (@intCast(u32, p.*.scale) << 6) | (alone << 3) | 5)
+        imm32(o, disp)
+        return
+    }
     var mod: u32 = 2
     if disp == 0 && base != 5 { mod = 0 } else if fits8(disp) { mod = 1 }
     if p.*.index == NONE32 && base != 4 {
@@ -212,6 +247,11 @@ fn alu(o: *Out, base: u32, extension: u32, width: u8, first: *const P, second: *
         } else if fits8(second.*.imm) {
             op(o, prefix, w, 0, 0x83, extension, first, 0)
             imm8(o, second.*.imm)
+        } else if first.*.kind == P_REG && first.*.reg == 0 && width >= 4 {
+            // (rax has a form of its own, a byte shorter.)
+            if w { b(o, 0x48) }
+            b(o, base + 5)
+            imm32(o, second.*.imm)
         } else {
             op(o, prefix, w, 0, 0x81, extension, first, 0)
             if width == 2 { imm16(o, second.*.imm) } else { imm32(o, second.*.imm) }
@@ -229,7 +269,16 @@ fn alu(o: *Out, base: u32, extension: u32, width: u8, first: *const P, second: *
     return false
 }
 
-fn floatPrefix(width: u8) -> u32 { return if width == 4 { 0xF3 } else { 0xF2 } }
+// (16: movups, the whole register.)
+fn floatPrefix(width: u8) -> u32 { return if width == 4 { 0xF3 } else if width == 16 { 0 } else { 0xF2 } }
+
+// A packed operation by its kind (vops.mlx): `field` and `p` the ModRM's.
+fn packedOp(o: *Out, c: u32, field: u32, p: *const P) -> void {
+    const kind = vops.kindOf(c)
+    const which = vops.prefix(kind)
+    op(o, if which == 0 { 0 } else if which == 1 { 0x66 } else if which == 2 { 0xF3 } else { 0xF2 }, vops.wide(kind), vops.map(kind) + 1, vops.code(kind), field, p, 0)
+    if vops.hasImm(kind) { imm8(o, vops.immOf(c)) }
+}
 
 // mov between a register and a register or memory, `width` bytes.
 fn move(o: *Out, width: u8, dst: *const P, src: *const P) -> bool {
@@ -245,6 +294,14 @@ fn move(o: *Out, width: u8, dst: *const P, src: *const P) -> bool {
         return true
     }
     return false
+}
+
+// A float instruction that leaves the upper part of its destination as
+// it was waits for whatever wrote that register last: made zero first,
+// unless it is the source.
+fn fresh(o: *Out, dst: *const P, src: *const P) -> void {
+    if src.*.kind == P_REG && src.*.reg == dst.*.reg { return }
+    op(o, 0, false, 1, 0x57, dst.*.reg & 15, dst, 0)
 }
 
 fn pop(o: *Out, register: u32) -> void {
@@ -265,14 +322,16 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
     o.*.fix = FIX_NONE
     o.*.fixAt = 0
     o.*.fixTarget = 0
+    o.*.fixAddend = 0
     if row == insts.NONE || row == insts.ENTRY || row == insts.KEEP { return DONE }
     if row == insts.MOV {
         if p0.*.kind == P_REG && p1.*.kind == P_REG {
             if p0.*.reg == p1.*.reg { return DONE }
-            op(o, 0, true, 0, 0x89, p1.*.reg, p0, 0)
+            // (MInst.cc 1: the upper half is zero or nobody's.)
+            op(o, 0, inst.*.cc != 1, 0, 0x89, p1.*.reg, p0, 0)
             return DONE
         }
-        return if move(o, width, p0, p1) { DONE } else { UNKNOWN }
+        return if move(o, if inst.*.cc == 1 && p0.*.kind == P_REG { 4 } else { width }, p0, p1) { DONE } else { UNKNOWN }
     }
     if row == insts.MOV_IMM {
         if width == 1 {
@@ -303,7 +362,7 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
         return DONE
     }
     if row == insts.LEA {
-        op(o, 0, true, 0, 0x8D, p0.*.reg, p1, 0)
+        op(o, 0, width != 4, 0, 0x8D, p0.*.reg, p1, 0)
         return DONE
     }
     if row == insts.ADD { return if alu(o, 0x00, 0, width, p0, p1) { DONE } else { UNKNOWN } }
@@ -314,7 +373,10 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
     if row == insts.CMP { return if alu(o, 0x38, 7, width, p0, p1) { DONE } else { UNKNOWN } }
     if row == insts.TEST {
         if p1.*.kind == P_IMM {
-            if width == 1 {
+            if width == 1 && p0.*.kind == P_REG && p0.*.reg == 0 {
+                b(o, 0xA8)
+                imm8(o, p1.*.imm)
+            } else if width == 1 {
                 op(o, 0, false, 0, 0xF6, 0, p0, BYTE_RM)
                 imm8(o, p1.*.imm)
             } else {
@@ -343,20 +405,23 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
     }
     if row == insts.SHL || row == insts.SHR || row == insts.SAR {
         const extension: u32 = if row == insts.SHL { 4 } else if row == insts.SHR { 5 } else { 7 }
+        const byte = width == 1
         if p1.*.kind == P_IMM {
-            op(o, 0, w, 0, 0xC1, extension, p0, 0)
-            imm8(o, p1.*.imm)
+            const once = p1.*.imm == 1
+            const opcode: u32 = if once { 0xD1 } else { 0xC1 }
+            op(o, sizePrefix(width), w, 0, if byte { opcode - 1 } else { opcode }, extension, p0, if byte { BYTE_RM } else { 0 })
+            if !once { imm8(o, p1.*.imm) }
         } else {
-            op(o, 0, w, 0, 0xD3, extension, p0, 0)
+            op(o, sizePrefix(width), w, 0, if byte { 0xD2 } else { 0xD3 }, extension, p0, if byte { BYTE_RM } else { 0 })
         }
         return DONE
     }
     if row == insts.NEG {
-        op(o, 0, w, 0, 0xF7, 3, p0, 0)
+        op(o, sizePrefix(width), w, 0, if width == 1 { 0xF6 } else { 0xF7 }, 3, p0, if width == 1 { BYTE_RM } else { 0 })
         return DONE
     }
     if row == insts.NOT {
-        op(o, 0, w, 0, 0xF7, 2, p0, 0)
+        op(o, sizePrefix(width), w, 0, if width == 1 { 0xF6 } else { 0xF7 }, 2, p0, if width == 1 { BYTE_RM } else { 0 })
         return DONE
     }
     if row == insts.BSWAP {
@@ -394,10 +459,11 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
     }
     if row == insts.MOVSX {
         const from = inst.*.cc
+        const wide = width != 4
         if from == 1 {
-            op(o, 0, true, 1, 0xBE, p0.*.reg, p1, BYTE_RM)
+            op(o, 0, wide, 1, 0xBE, p0.*.reg, p1, BYTE_RM)
         } else if from == 2 {
-            op(o, 0, true, 1, 0xBF, p0.*.reg, p1, 0)
+            op(o, 0, wide, 1, 0xBF, p0.*.reg, p1, 0)
         } else if from == 4 {
             op(o, 0, true, 0, 0x63, p0.*.reg, p1, 0)
         } else {
@@ -436,14 +502,31 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
     }
     if row == insts.RET {
         const saved = frame.savedCount(e.*.savedMask)
+        if !e.*.m.*.usesFramePointer || inst.*.cc != 0 {
+            // (No frame here: rsp is where it was.)
+            b(o, 0xC3)
+            return DONE
+        }
         if saved == 0 {
-            b(o, 0xC9)
+            // pop rbp where rsp is there already, else leave.
+            b(o, if e.*.m.*.frameBytes == 0 { 0x5D } else { 0xC9 })
         } else {
-            // lea rsp, [rbp - 8 saved]; the pops, the last pushed first.
-            b(o, 0x48)
-            b(o, 0x8D)
-            b(o, 0x65)
-            b(o, (0 -% (saved * 8)) & 255)
+            // rsp back to the saved registers; the pops, the last pushed
+            // first. By `add` where a byte holds the frame: rbp was
+            // loaded by the last callee's pop, and behind an rsp made of
+            // it every return waits for the load of the one before.
+            if e.*.m.*.frameBytes != 0 {
+                b(o, 0x48)
+                if e.*.m.*.frameBytes < 128 {
+                    b(o, 0x83)
+                    b(o, 0xC4)
+                    b(o, e.*.m.*.frameBytes)
+                } else {
+                    b(o, 0x8D)
+                    b(o, 0x65)
+                    b(o, (0 -% (saved * 8)) & 255)
+                }
+            }
             var register: u32 = 16
             while register > 0 {
                 register -= 1
@@ -465,14 +548,15 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
         return DONE
     }
     if row == insts.SDIVREM || row == insts.UDIVREM {
+        // (4 bytes wide: cdq; idiv r32.)
         if row == insts.SDIVREM {
-            b(o, 0x48)
+            if width != 4 { b(o, 0x48) }
             b(o, 0x99)
         } else {
             b(o, 0x31)
             b(o, 0xD2)
         }
-        op(o, 0, true, 0, 0xF7, if row == insts.SDIVREM { 7 } else { 6 }, p0, 0)
+        op(o, 0, width != 4, 0, 0xF7, if row == insts.SDIVREM { 7 } else { 6 }, p0, 0)
         return DONE
     }
     if row == insts.MUL {
@@ -486,20 +570,71 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
             return DONE
         }
         if p0.*.kind == P_REG {
-            op(o, floatPrefix(width), false, 1, 0x10, p0.*.reg & 15, p1, 0)
+            // (16 bytes: movups.)
+            op(o, if width == 16 { 0 } else { floatPrefix(width) }, false, 1, 0x10, p0.*.reg & 15, p1, 0)
             return DONE
         }
         if p1.*.kind != P_REG { return UNKNOWN }
-        op(o, floatPrefix(width), false, 1, 0x11, p1.*.reg & 15, p0, 0)
+        op(o, if width == 16 { 0 } else { floatPrefix(width) }, false, 1, 0x11, p1.*.reg & 15, p0, 0)
         return DONE
     }
-    if row == insts.ADDS || row == insts.SUBS || row == insts.MULS || row == insts.DIVS || row == insts.SQRTS {
-        const opcode: u32 = if row == insts.ADDS { 0x58 } else if row == insts.SUBS { 0x5C } else if row == insts.MULS { 0x59 } else if row == insts.DIVS { 0x5E } else { 0x51 }
+    if row == insts.PACKED || row == insts.PACKED_TO {
+        const kind = vops.kindOf(p2.*.imm)
+        // (movd and movq to a general register write the ModRM's rm.)
+        if vops.code(kind) == 0x7E && vops.prefix(kind) == 1 { packedOp(o, p2.*.imm, p1.*.reg & 15, p0) } else { packedOp(o, p2.*.imm, p0.*.reg & 15, p1) }
+        return DONE
+    }
+    if row == insts.PACKED_SHIFT {
+        packedOp(o, p1.*.imm, vops.field(vops.kindOf(p1.*.imm)), p0)
+        return DONE
+    }
+    if row == insts.PACKED_FILL {
+        // xorps x, x; pcmpeqd x, x
+        op(o, if p1.*.imm == 0 { 0 } else { 0x66 }, false, 1, if p1.*.imm == 0 { 0x57 } else { 0x76 }, p0.*.reg & 15, p0, 0)
+        return DONE
+    }
+    if row == insts.ADDS || row == insts.SUBS || row == insts.MULS || row == insts.DIVS || row == insts.SQRTS || row == insts.MINS || row == insts.MAXS {
+        const opcode: u32 = if row == insts.ADDS { 0x58 } else if row == insts.SUBS { 0x5C } else if row == insts.MULS { 0x59 } else if row == insts.DIVS { 0x5E } else if row == insts.MINS { 0x5D } else if row == insts.MAXS { 0x5F } else { 0x51 }
+        if row == insts.SQRTS { fresh(o, p0, p1) }
         op(o, floatPrefix(width), false, 1, opcode, p0.*.reg & 15, p1, 0)
+        return DONE
+    }
+    if row == insts.MIN_NUMBER || row == insts.MAX_NUMBER {
+        op(o, if width == 4 { 0 } else { 0x66 }, false, 1, 0x2E, p1.*.reg & 15, p1, 0)
+        b(o, 0x7A)
+        b(o, 0)
+        const over = o.*.length
+        op(o, floatPrefix(width), false, 1, if row == insts.MIN_NUMBER { 0x5D } else { 0x5F }, p0.*.reg & 15, p1, 0)
+        o.*.bytes[@intCast(usize, over - 1)] = @intCast(u8, o.*.length - over)
         return DONE
     }
     if row == insts.XORPS {
         op(o, 0, false, 1, 0x57, p0.*.reg & 15, p1, 0)
+        return DONE
+    }
+    if row == insts.PAIRS {
+        op(o, 0, false, 1, 0x14, p0.*.reg & 15, p1, 0)
+        return DONE
+    }
+    if row == insts.PICKS {
+        op(o, 0x66, false, 1, 0x70, p0.*.reg & 15, p1, 0)
+        imm8(o, @intCast(u32, inst.*.cc))
+        return DONE
+    }
+    if row == insts.ZEROS {
+        op(o, 0, false, 1, 0x57, p0.*.reg & 15, p0, 0)
+        return DONE
+    }
+    if row == insts.BT {
+        // (Two registers only: in memory a count beyond the width asks for
+        // a bit of the word behind.)
+        if p0.*.kind != P_REG { return UNKNOWN }
+        if p1.*.kind == P_REG {
+            op(o, 0, w, 1, 0xA3, p1.*.reg, p0, 0)
+            return DONE
+        }
+        op(o, 0, w, 1, 0xBA, 4, p0, 0)
+        imm8(o, p1.*.imm)
         return DONE
     }
     if row == insts.UCOMIS {
@@ -507,7 +642,8 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
         return DONE
     }
     if row == insts.CVTSI2S {
-        op(o, floatPrefix(width), true, 1, 0x2A, p0.*.reg & 15, p1, 0)
+        fresh(o, p0, p1)
+        op(o, floatPrefix(width), inst.*.cc != 4, 1, 0x2A, p0.*.reg & 15, p1, 0)
         return DONE
     }
     if row == insts.CVTTS2SI {
@@ -516,6 +652,7 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
     }
     if row == insts.CVTS2S {
         // (The width is the result's: cvtss2sd for a double.)
+        fresh(o, p0, p1)
         op(o, if width == 8 { 0xF3 } else { 0xF2 }, false, 1, 0x5A, p0.*.reg & 15, p1, 0)
         return DONE
     }
@@ -528,6 +665,7 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
         return DONE
     }
     if row == insts.ROUNDS {
+        fresh(o, p0, p1)
         op(o, 0x66, false, 3, if width == 4 { 0x0A } else { 0x0B }, p0.*.reg & 15, p1, 0)
         imm8(o, 8 | @intCast(u32, inst.*.cc & 3))
         return DONE
@@ -537,7 +675,8 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
         return DONE
     }
     if row == insts.GLOBAL {
-        if e.*.m.*.f.*.syms[p1.*.imm].kind != ir.SYM_FUNC { return CLIENT }
+        const kind = e.*.m.*.f.*.syms[p1.*.imm].kind
+        if kind != ir.SYM_FUNC && kind != ir.SYM_LABEL { return CLIENT }
         b(o, if p0.*.reg & 8 != 0 { 0x4C } else { 0x48 })
         b(o, 0x8D)
         b(o, ((p0.*.reg & 7) << 3) | 5)
@@ -550,6 +689,11 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
     if row == insts.XCHG {
         op(o, sizePrefix(width), w, 0, if width == 1 { 0x86 } else { 0x87 }, p1.*.reg, p0, if width == 1 { BYTE_FIELD } else { 0 })
         return DONE
+    }
+    if row == insts.LOCKED {
+        b(o, 0xF0)
+        const group = @intCast(u32, inst.*.cc)
+        return if alu(o, group * 8, group, width, p0, p1) { DONE } else { UNKNOWN }
     }
     if row == insts.XADD || row == insts.CMPXCHG {
         b(o, 0xF0)
@@ -581,6 +725,7 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
         at.scale = 0
         at.reg = 0
         at.base = p0.*.reg
+        at.sym = NONE32
         at.index = NONE32
         at.disp = 0
         at.imm = 0
@@ -599,6 +744,84 @@ pub fn encode(e: *const Env, inst: *const mir.MInst, words: [*]const u64, locati
         op(o, sizePrefix(width), w, 1, if width == 1 { 0xB0 } else { 0xB1 }, t.*.reg, &at, if width == 1 { BYTE_FIELD } else { 0 })
         b(o, 0x75)
         b(o, (again -% (o.*.length + 1)) & 255)
+        return DONE
+    }
+    if row == insts.TRAP_IF {
+        b(o, 0x0F)
+        b(o, 0x80 + @intCast(u32, inst.*.cc))
+        o.*.fix = FIX_TRAP
+        o.*.fixAt = o.*.length
+        o.*.fixTarget = p0.*.imm
+        imm32(o, 0)
+        return DONE
+    }
+    if row == insts.STATE {
+        const kind = p1.*.imm
+        if kind == ops.MR_THREAD {
+            // mov r, fs:[0]
+            b(o, 0x64)
+            b(o, if p0.*.reg & 8 != 0 { 0x4C } else { 0x48 })
+            b(o, 0x8B)
+            b(o, ((p0.*.reg & 7) << 3) | 4)
+            b(o, 0x25)
+            imm32(o, 0)
+            return DONE
+        }
+        var from: P = undefined
+        from.kind = P_REG
+        from.scale = 0
+        from.reg = if kind == ops.MR_ARENA_BASE { 14 } else if kind == ops.MR_ARENA_END { 15 } else { 5 }
+        from.base = 15
+        from.index = NONE32
+        from.sym = NONE32
+        from.disp = 0
+        from.imm = 0
+        if kind == ops.MR_TLS {
+            from.kind = P_MEM
+            from.disp = @bitCast(i32, p2.*.imm)
+            op(o, 0, true, 0, 0x8D, p0.*.reg, &from, 0)
+        } else {
+            op(o, 0, true, 0, 0x8B, p0.*.reg, &from, 0)
+        }
+        return DONE
+    }
+    if row == insts.CYCLES {
+        // rdtsc; shl rdx, 32; or rax, rdx
+        b(o, 0x0F)
+        b(o, 0x31)
+        b(o, 0x48)
+        b(o, 0xC1)
+        b(o, 0xE2)
+        b(o, 0x20)
+        b(o, 0x48)
+        b(o, 0x09)
+        b(o, 0xD0)
+        return DONE
+    }
+    if row == insts.ARENA_TAKE {
+        // lock xadd [r14], r
+        b(o, 0xF0)
+        b(o, if p0.*.reg & 8 != 0 { 0x4D } else { 0x49 })
+        b(o, 0x0F)
+        b(o, 0xC1)
+        b(o, ((p0.*.reg & 7) << 3) | 6)
+        return DONE
+    }
+    if row == insts.ARENA_CHECK {
+        // cmp r, r15
+        b(o, if p0.*.reg & 8 != 0 { 0x4D } else { 0x4C })
+        b(o, 0x39)
+        b(o, 0xF8 | (p0.*.reg & 7))
+        return DONE
+    }
+    if row == insts.SYSCALL {
+        b(o, 0x0F)
+        b(o, 0x05)
+        return DONE
+    }
+    if row == insts.PAUSE {
+        b(o, 0xF3)
+        b(o, 0x90)
         return DONE
     }
     if row == insts.OPAQUE || row == insts.UTOF || row == insts.FTOU { return CLIENT }

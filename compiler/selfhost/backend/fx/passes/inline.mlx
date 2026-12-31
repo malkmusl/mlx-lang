@@ -22,6 +22,7 @@ const cfg = @import("../cfg.mlx")
 const client = @import("../client.mlx")
 const summary = @import("../summary.mlx")
 const clean = @import("./clean.mlx")
+const estimate = @import("./estimate.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -31,6 +32,8 @@ pub const ST_SITES: usize = 0
 pub const ST_INLINED: usize = 1
 // + reason a site stayed a call.
 pub const ST_REASON: usize = 2
+// Calls through an address that was a function's: direct now.
+pub const ST_TURNED: usize = 16
 pub const STATS: usize = 20
 
 pub const R_NO_BODY: usize = 0
@@ -45,7 +48,8 @@ pub const R_LIMIT: usize = 8
 pub const R_RESULT: usize = 9
 pub const R_COLD: usize = 10
 pub const R_FRAME: usize = 11
-pub const REASONS: usize = 12
+pub const R_COUNT: usize = 12
+pub const REASONS: usize = 13
 
 pub fn reasonName(reason: usize) -> []const u8 {
     if reason == R_NO_BODY { return "no body kept" }
@@ -60,6 +64,7 @@ pub fn reasonName(reason: usize) -> []const u8 {
     if reason == R_RESULT { return "a result read as a whole" }
     if reason == R_COLD { return "too large for a cold site" }
     if reason == R_FRAME { return "its places in the frame" }
+    if reason == R_COUNT { return "fewer arguments than parameters" }
     return "?"
 }
 
@@ -68,23 +73,106 @@ const CHAIN: u32 = 12
 // The limits that are not the Config's.
 const LIMIT_CAP: u32 = 140
 const BONUS_CONSTANT: u32 = 10
+const BONUS_CALLEE: u32 = 20
 const BONUS_ADDRESS: u32 = 15
 const BONUS_LEAF: u32 = 20
 const GROWTH_NODES: u32 = 1500
+// A function of Mlx's: the largest body of one that is called once, and
+// what a function may grow by.
+const ONCE_LIMIT: u32 = 140
+const MLX_GROWTH_NODES: u32 = 400
 
 fn count(s: *ir.Session, index: usize) -> void { s.*.stats[ST_BASE + index] += 1 }
 
+// MLX_FX_DUMP=TEXT:sites: every site of the functions whose name holds
+// TEXT ("all": of all), with the callee, its body's size, the site's
+// limit, and why it stayed a call.
+fn tracing(f: *ir.Func) -> bool {
+    const c = &f.*.session.*.config
+    if c.*.dumpPassLength != 5 || c.*.dumpPass[0] != 115 || c.*.dumpPass[1] != 105 || c.*.dumpPass[2] != 116 || c.*.dumpPass[3] != 101 || c.*.dumpPass[4] != 115 { return false }
+    if c.*.dumpLength == 3 && c.*.dump[0] == 97 && c.*.dump[1] == 108 && c.*.dump[2] == 108 { return true }
+    if f.*.name == NONE32 { return false }
+    const name = &f.*.syms[f.*.name]
+    var at: usize = 0
+    while at + c.*.dumpLength <= @intCast(usize, name.*.length) {
+        var k: usize = 0
+        while k < c.*.dumpLength && name.*.name[at + k] == c.*.dump[k] { k += 1 }
+        if k == c.*.dumpLength { return true }
+        at += 1
+    }
+    return false
+}
+
+fn trace(f: *ir.Func, call: u32, size: u32, most: u32, why: []const u8) -> void {
+    const s = f.*.session
+    const m = ir.mark(s)
+    var t: ir.Text = undefined
+    ir.textInit(s, &t, 256)
+    if f.*.name != NONE32 { ir.putBytes(s, &t, f.*.syms[f.*.name].name, @intCast(usize, f.*.syms[f.*.name].length)) }
+    ir.put(s, &t, ": call of ")
+    const sym = &f.*.syms[f.*.calls[f.*.nodes[call].aux].sym]
+    ir.putBytes(s, &t, sym.*.name, @intCast(usize, sym.*.length))
+    ir.put(s, &t, " size ")
+    ir.putNumber(s, &t, @intCast(u64, size))
+    ir.put(s, &t, " limit ")
+    ir.putNumber(s, &t, @intCast(u64, most))
+    ir.put(s, &t, " frequency ")
+    ir.putNumber(s, &t, @intCast(u64, f.*.blocks[f.*.nodes[call].block].freq))
+    ir.put(s, &t, ": ")
+    ir.put(s, &t, why)
+    ir.put(s, &t, "\n")
+    ir.logPut(s, t.bytes, t.length)
+    ir.release(s, m)
+}
+
 fn isFloat(ty: u8) -> bool { return ty == ops.T_F32 || ty == ops.T_F64 }
 
-// The largest body the site takes.
-fn limit(f: *ir.Func, call: u32, sum: *const client.Summary, src: *ir.Func) -> u32 {
+// Whether the site is the one that names the callee: not a call that came
+// with a body (that body is in other functions too) or that was made
+// through the callee's address.
+fn once(record: *const ir.Call, sum: *const client.Summary) -> bool {
+    return sum.*.flags & client.S_ONCE != 0 && record.*.site == NONE32 && record.*.flags & ir.C_TURNED == 0
+}
+
+// Whether the body calls itself: only its first round would be put here,
+// the calls in it stay. A loop alone is no reason for it (a loop in a
+// loop is: there the first round is the most of it).
+fn recursive(src: *ir.Func) -> bool {
+    var k: u32 = 0
+    while src.*.client != 0 && k < src.*.callCount {
+        const sym = src.*.calls[k].sym
+        if sym != NONE32 && src.*.syms[sym].kind == ir.SYM_FUNC && src.*.syms[sym].client == src.*.client { return true }
+        k += 1
+    }
+    return false
+}
+
+// The largest body the site takes. A cold site only one that is no
+// larger than the call it replaces; the one name of a function
+// (S_ONCE) nearly any, its own code is not made then.
+fn limit(f: *ir.Func, call: u32, sites: *const Sites, sum: *const client.Summary, src: *ir.Func) -> u32 {
     const c = &f.*.session.*.config
     if sum.*.flags & client.S_ALWAYS != 0 { return summary.KEEP_ALWAYS_SIZE }
     const n = &f.*.nodes[call]
     const record = &f.*.calls[n.*.aux]
     const b = &f.*.blocks[n.*.block]
-    if b.*.freq == 0 || b.*.flags & ir.B_COLD != 0 || f.*.flags & ir.F_COLD != 0 || record.*.flags & (ir.C_COLD | ir.C_NORETURN) != 0 || sum.*.flags & client.S_COLD != 0 { return c.*.inlineBase }
+    const cold = b.*.freq == 0 || b.*.flags & (ir.B_COLD | ir.B_RARE) != 0 || f.*.flags & ir.F_COLD != 0 || record.*.flags & (ir.C_COLD | ir.C_NORETURN) != 0 || sum.*.flags & client.S_COLD != 0
+    const own = summary.callWeight(f, call)
+    const least = if own < c.*.inlineBase && c.*.inlineBase <= LIMIT_CAP { own } else { c.*.inlineBase }
+    if cold { return least }
+    if once(record, sum) { return if f.*.abi == client.ABI_MLX { ONCE_LIMIT } else { summary.KEEP_SIZE } }
+    // (A body taken wherever it is called: what it took itself would go
+    // with it everywhere. Its calls are sites again where it is taken,
+    // and how often they run is known there.)
+    const come = f.*.blocks[f.*.entry].freq
+    const looped = b.*.depth >= 1 && b.*.freq >= come
+    if f.*.flags & ir.F_ALWAYS != 0 && c.*.inlineCarried != 0 { return if c.*.inlineCarried < least { least } else { c.*.inlineCarried } }
+    const copies = if sites.*.keyCount == 0 { 0 } else { copied(sites, f.*.syms[record.*.sym].client) }
+    if copies >= c.*.inlineCopies && !looped { return least }
     var most: u32 = if sum.*.flags & client.S_DECLARED_INLINE != 0 { c.*.inlineDeclared } else { c.*.inlineHot }
+    // (Arguments through memory: written, read and copied by the call,
+    // often nothing at all in the caller.)
+    most += sum.*.stackBytes / 8 * 2
     // What the copy folds: a constant that decides a branch or is
     // called, the address of a local that is only loaded and stored
     // through (the object comes apart in the caller).
@@ -109,76 +197,87 @@ fn limit(f: *ir.Func, call: u32, sum: *const client.Summary, src: *ir.Func) -> u
             if (param.*.flags == 2) == float_class && param.*.a == number {
                 const use = sum.*.paramUses[p]
                 if arg.*.op == ops.CONST && use & (client.P_BRANCH | client.P_CALLEE) != 0 { most += BONUS_CONSTANT }
-                if arg.*.op == ops.GADDR && use & client.P_CALLEE != 0 { most += BONUS_CONSTANT }
-                if arg.*.op == ops.OADDR && use == client.P_ADDRESS { most += BONUS_ADDRESS }
+                if arg.*.op == ops.GADDR && use & client.P_CALLEE != 0 { most += BONUS_CALLEE }
+                if arg.*.op == ops.OADDR && use & ~(client.P_LENT | client.P_BACK) == client.P_ADDRESS { most += BONUS_ADDRESS }
             }
             p += 1
         }
         k += 1
     }
     if sum.*.flags & client.S_LEAF != 0 && sum.*.flags & client.S_LOOP_FREE != 0 { most += BONUS_LEAF }
-    if b.*.depth >= 1 { most += most / 2 }
+    if looped && (b.*.depth >= 2 || !recursive(src)) { most = most * c.*.inlineLoop / 100 } else {
+        if b.*.freq < come / 4 { most = most * c.*.inlineRare / 100 }
+        // (A leaf's second copy too saves the registers a call costs.)
+        if copies != 0 && sum.*.flags & client.S_LEAF == 0 { most = most * c.*.inlineAgain / 100 }
+    }
     if most > LIMIT_CAP { most = LIMIT_CAP }
     if most < c.*.inlineBase { most = c.*.inlineBase }
     return most
 }
 
-// Whether the site's arguments and result are what the callee's
-// parameters and results are: count and class of each (design 12, C21).
-fn fits(f: *ir.Func, call: u32, src: *ir.Func) -> bool {
-    const n = &f.*.nodes[call]
-    const record = &f.*.calls[n.*.aux]
-    if record.*.abi != src.*.abi || f.*.abi != src.*.abi { return false }
-    if record.*.argCount != src.*.paramCount { return false }
-    // (A call whose result nothing reads says none and is refused with
-    // the rest: 20,144 of the 49,411 sites of JSC's b3-15. Taking them is
-    // right too, the value is dropped, but the bodies between grow past
-    // what is kept and the unit from 2230 to 2436 kB: the sizes come
-    // first.)
-    if record.*.ret0 != src.*.ret0 || record.*.ret1 != src.*.ret1 { return false }
+// Whether the site gives a constant or the address of an object for a
+// parameter that decides a branch of the body.
+fn decided(f: *ir.Func, call: u32, sum: *const client.Summary, src: *ir.Func) -> bool {
+    const record = &f.*.calls[f.*.nodes[call].aux]
     var ints: u32 = 0
-    var floats: u32 = 0
     var k: u32 = 0
     while k < record.*.argCount {
         const arg = &f.*.nodes[ir.resolve(f, f.*.lists[record.*.args + k])]
-        var number: u32 = 0
-        const float_class = isFloat(arg.*.ty)
-        if float_class {
-            number = floats
-            floats += 1
-        } else {
-            number = ints
-            ints += 1
-        }
-        // The callee's parameter with this class and number, and its type.
-        var found = false
+        k += 1
+        if isFloat(arg.*.ty) { continue }
+        ints += 1
+        if arg.*.op != ops.CONST && arg.*.op != ops.OADDR && arg.*.op != ops.GADDR { continue }
         var p: u32 = 0
-        while p < src.*.paramCount {
+        while p < src.*.paramCount && p < 8 {
             const param = &src.*.nodes[src.*.lists[src.*.params + p]]
-            if (param.*.flags == 2) == float_class && param.*.a == number {
-                if param.*.ty != arg.*.ty { return false }
-                found = true
-            }
+            if param.*.flags != 2 && param.*.a == ints - 1 && sum.*.paramUses[p] & client.P_BRANCH != 0 { return true }
             p += 1
         }
-        if !found { return false }
+    }
+    return false
+}
+
+// The site's arguments against the callee's parameters (design 12, C21):
+// 0, or the reason the body cannot take the call's place. A parameter is
+// an argument by its class and its number in it, as the convention has
+// it: integers beyond the sixth and floats beyond the eighth are words
+// of the stack, which the body reads as objects (Summary.stackBytes). An
+// argument no parameter reads is only not read; a float of the other
+// width is the low bytes of the register (inlineAt converts it). A
+// result nothing reads is dropped, and one the body does not give (a
+// function that ends without a return) is 0.
+fn fits(f: *ir.Func, call: u32, src: *ir.Func, sum: *const client.Summary) -> usize {
+    const n = &f.*.nodes[call]
+    const record = &f.*.calls[n.*.aux]
+    if record.*.abi != src.*.abi || f.*.abi != src.*.abi { return R_TYPES }
+    if f.*.abi == client.ABI_MLX {
+        // (Every call of Mlx says one integer word at least, that of a
+        // function without a result too, and the bare error of an error
+        // union is shorter than the union: a word the body does not give
+        // is one nothing reads.)
+        if (record.*.ret0 == 2) != (src.*.ret0 == 2) { return R_TYPES }
+        if src.*.ret1 != 0 && record.*.ret1 != 0 && record.*.ret1 != src.*.ret1 { return R_TYPES }
+    } else if record.*.ret0 != 0 && src.*.ret0 != 0 && (record.*.ret0 != src.*.ret0 || record.*.ret1 != src.*.ret1) { return R_TYPES }
+    var ints: u32 = 0
+    var floats: u32 = 0
+    var words: u32 = 0
+    var k: u32 = 0
+    while k < record.*.argCount {
+        if isFloat(f.*.nodes[ir.resolve(f, f.*.lists[record.*.args + k])].ty) {
+            if floats < 8 { floats += 1 } else { words += 1 }
+        } else {
+            if ints < 6 { ints += 1 } else { words += 1 }
+        }
         k += 1
     }
-    // The result words' types, from the callee's first `ret`.
-    var b: u32 = 0
-    while b < src.*.blockCount {
-        if src.*.blocks[b].flags & ir.B_DEAD == 0 {
-            const t = &src.*.nodes[src.*.blocks[b].last]
-            if t.*.op == ops.RET {
-                if (t.*.a == NONE32) != (src.*.ret0 == 0) || (t.*.b == NONE32) != (src.*.ret1 == 0) { return false }
-                if src.*.ret1 == 0 && src.*.ret0 != 0 && n.*.ty != ops.T_NONE && src.*.nodes[t.*.a].ty != n.*.ty { return false }
-                if src.*.ret0 != 0 && src.*.ret1 == 0 && n.*.ty == ops.T_TUPLE { return false }
-                if src.*.ret1 != 0 && n.*.ty != ops.T_TUPLE { return false }
-            }
-        }
-        b += 1
+    var p: u32 = 0
+    while p < src.*.paramCount {
+        const param = &src.*.nodes[src.*.lists[src.*.params + p]]
+        if param.*.a >= (if param.*.flags == 2 { floats } else { ints }) { return R_COUNT }
+        p += 1
     }
-    return true
+    if sum.*.stackBytes > words * 8 { return R_COUNT }
+    return 0
 }
 
 // Whether the callee `sym` is among the bodies the call lies in, or
@@ -203,10 +302,364 @@ fn inChain(f: *ir.Func, site: u32, sym: u32, reason: *usize) -> bool {
     return false
 }
 
+// A value of the class of `ty`, as `ty`: a float of the other width by
+// the register's low bytes.
+fn asType(f: *ir.Func, into: u32, before: u32, value: u32, ty: u8) -> u32 {
+    const have = f.*.nodes[value].ty
+    if have == ty { return value }
+    var word = value
+    if have != ops.T_I64 { word = ir.add(f, into, before, ops.BITCAST, ops.T_I64, value, NONE32, NONE32) }
+    if ty == ops.T_I64 { return word }
+    return ir.add(f, into, before, ops.BITCAST, ty, word, NONE32, NONE32)
+}
+
+// --- the readers of the calls that give two words ---
+//
+// By node (an array that grows with them): a call's first `proj`, a
+// `proj`'s next of the same call (NONE32: none more), WHOLE at a call
+// something reads undivided. Made once for f and then for each body put
+// in, so a site costs its own readers and no walk over the function.
+const WHOLE: u32 = 0xFFFFFFFE
+
+const Sites = struct {
+    f: *ir.Func
+    sites: [*]u32
+    count: u32
+    capacity: u32
+    readers: [*]u32
+    readerCap: u32
+    // Calls made direct on the way.
+    turned: u32
+    // The callees whose bodies are in the function (the first of them),
+    // by the front end's name for them, and how many bodies of each.
+    keys: [KEYS]usize
+    copies: [KEYS]u32
+    keyCount: u32
+}
+
+const KEYS: usize = 32
+
+// How many bodies of the callee `key` are in the function already.
+fn copied(r: *const Sites, key: usize) -> u32 {
+    var k: u32 = 0
+    while k < r.*.keyCount {
+        if r.*.keys[k] == key { return r.*.copies[k] }
+        k += 1
+    }
+    return 0
+}
+
+fn countCopy(r: *Sites, key: usize) -> void {
+    var k: u32 = 0
+    while k < r.*.keyCount {
+        if r.*.keys[k] == key {
+            r.*.copies[k] += 1
+            return
+        }
+        k += 1
+    }
+    if k < @intCast(u32, KEYS) {
+        r.*.keys[k] = key
+        r.*.copies[k] = 1
+        r.*.keyCount = k + 1
+    }
+}
+
+fn initSites(r: *Sites, f: *ir.Func) -> void {
+    const s = f.*.session
+    r.*.f = f
+    r.*.count = 0
+    r.*.turned = 0
+    r.*.keyCount = 0
+    r.*.capacity = 64
+    r.*.readerCap = f.*.nodeCount + 64
+    unsafe {
+        r.*.sites = @ptrCast([*]u32, ir.alloc(s, @intCast(usize, r.*.capacity) * 4, 4))
+        r.*.readers = @ptrCast([*]u32, ir.alloc(s, @intCast(usize, r.*.readerCap) * 4, 4))
+    }
+    var k: u32 = 0
+    while k < r.*.readerCap {
+        r.*.readers[k] = NONE32
+        k += 1
+    }
+}
+
+fn whole(r: *Sites, value: u32) -> void {
+    if value == NONE32 { return }
+    const v = ir.resolve(r.*.f, value)
+    if r.*.f.*.nodes[v].op == ops.CALL && r.*.f.*.nodes[v].ty == ops.T_TUPLE { r.*.readers[v] = WHOLE }
+}
+
+// The call `id` through an address that is a function's: a call of that
+// function (a comparator, a class of sizes handed down as a pointer).
+// Not where the LIR is written back: the callee would need a symbol of it.
+fn direct(f: *ir.Func, id: u32) -> bool {
+    const s = f.*.session
+    const n = &f.*.nodes[id]
+    if n.*.a == NONE32 || s.*.config.backend != client.BACKEND_X86 { return false }
+    const from = &f.*.nodes[ir.resolve(f, n.*.a)]
+    if from.*.op != ops.GADDR || from.*.b != 0 { return false }
+    const record = &f.*.calls[n.*.aux]
+    var sym = from.*.a
+    if f.*.syms[sym].kind != ir.SYM_FUNC {
+        var target: client.FunctionRef = undefined
+        if !s.*.client.function(s.*.client.context, f.*.syms[sym].client, &target) { return false }
+        sym = ir.funcSym(f, target.name, @intCast(u32, target.length), target.client)
+    }
+    record.*.sym = sym
+    record.*.flags |= ir.C_TURNED
+    n.*.a = NONE32
+    count(s, ST_TURNED)
+    return true
+}
+
+// Whether a call of the function became direct since the inliner was
+// here, or goes through an address known now.
+fn opened(f: *ir.Func) -> bool {
+    var at: u32 = 0
+    while at < f.*.nodeCount {
+        const n = &f.*.nodes[at]
+        if n.*.op == ops.CALL && n.*.block != NONE32 {
+            if n.*.a == NONE32 {
+                if f.*.calls[n.*.aux].flags & ir.C_SEEN == 0 { return true }
+            } else if f.*.nodes[ir.resolve(f, n.*.a)].op == ops.GADDR {
+                return true
+            }
+        }
+        at += 1
+    }
+    return false
+}
+
+// The linked node `id` noted: a direct call is a site, a `proj` a reader
+// of its call. With `fresh` only a call no visit has seen is one.
+fn note(r: *Sites, id: u32, fresh: bool) -> void {
+    const f = r.*.f
+    const s = f.*.session
+    if f.*.nodeCount > r.*.readerCap {
+        const capacity = f.*.nodeCount * 2
+        unsafe { r.*.readers = @ptrCast([*]u32, ir.grow(s, @ptrCast([*]u8, r.*.readers), @intCast(usize, r.*.readerCap) * 4, @intCast(usize, capacity) * 4, 4)) }
+        var k = r.*.readerCap
+        while k < capacity {
+            r.*.readers[k] = NONE32
+            k += 1
+        }
+        r.*.readerCap = capacity
+    }
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    if op == ops.CALL {
+        var site = !fresh || f.*.calls[n.*.aux].flags & ir.C_SEEN == 0
+        if f.*.calls[n.*.aux].sym == NONE32 {
+            site = direct(f, id)
+            if site { r.*.turned += 1 }
+        }
+        if site {
+            f.*.calls[n.*.aux].flags |= ir.C_SEEN
+            if r.*.count == r.*.capacity {
+                unsafe { r.*.sites = @ptrCast([*]u32, ir.grow(s, @ptrCast([*]u8, r.*.sites), @intCast(usize, r.*.capacity) * 4, @intCast(usize, r.*.capacity) * 8, 4)) }
+                r.*.capacity *= 2
+            }
+            r.*.sites[r.*.count] = id
+            r.*.count += 1
+        }
+        return
+    }
+    if op == ops.PROJ {
+        const from = ir.resolve(f, n.*.a)
+        if f.*.nodes[from].op == ops.CALL && r.*.readers[from] != WHOLE {
+            r.*.readers[id] = r.*.readers[from]
+            r.*.readers[from] = id
+        }
+        return
+    }
+    // (Nothing else reads two words at once but what keeps, hides or
+    // joins them.)
+    if op == ops.KEEPALIVE || op == ops.OPAQUE || n.*.ty == ops.T_TUPLE {
+        const values = ir.valueCount(f, id)
+        var k: u32 = 0
+        while k < values {
+            whole(r, ir.value(f, id, k))
+            k += 1
+        }
+    }
+}
+
+// What stands before the node `call` in block b, in a new block that
+// takes b's phis and the edges into b (the new block).
+fn cut(f: *ir.Func, b: u32, call: u32) -> u32 {
+    const front = ir.newBlock(f)
+    const to = &f.*.blocks[front]
+    const from = &f.*.blocks[b]
+    to.*.freq = from.*.freq
+    to.*.depth = from.*.depth
+    to.*.flags = from.*.flags
+    from.*.flags &= ~ir.B_ENTRY
+    if f.*.entry == b { f.*.entry = front }
+    const last = f.*.nodes[call].prev
+    if last != NONE32 {
+        to.*.first = from.*.first
+        to.*.last = last
+        f.*.nodes[last].next = NONE32
+        f.*.nodes[call].prev = NONE32
+        from.*.first = call
+        var at = to.*.first
+        while at != NONE32 {
+            f.*.nodes[at].block = front
+            at = f.*.nodes[at].next
+        }
+    }
+    to.*.preds = from.*.preds
+    to.*.predCount = from.*.predCount
+    to.*.predCap = from.*.predCap
+    from.*.preds = 0
+    from.*.predCount = 0
+    from.*.predCap = 0
+    var k: u32 = 0
+    while k < f.*.blocks[front].predCount {
+        ir.setSucc(f, ir.predBlock(f, front, k), ir.predIndex(f, front, k), front)
+        k += 1
+    }
+    return front
+}
+
+// The callee of the call that stays never returns (Summary's S_STAYS:
+// WTF's CrashOnOverflow::overflowed, a function that throws): what is
+// behind the call is not reached. It is cut off, into the block nothing
+// goes to that keeps the call's readers until the end of the run. The
+// number of nodes cut off counted, false when there was nothing to cut.
+fn endBehind(f: *ir.Func, call: u32) -> bool {
+    f.*.calls[f.*.nodes[call].aux].flags |= ir.C_NORETURN
+    const next = f.*.nodes[call].next
+    if next == NONE32 || f.*.nodes[next].op == ops.TRAP { return false }
+    const front = cut(f, f.*.nodes[call].block, next)
+    const end = ir.add(f, front, NONE32, ops.TRAP, ops.T_NONE, 0, NONE32, NONE32)
+    f.*.valid = 0
+    return true
+}
+
+// The entry gets back the number it had before its sites were cut off it
+// (`first`: the text form and what reads the blocks in order expect it
+// there): the two blocks' contents changed for each other, with the
+// edges that name them. Nothing jumps to the entry.
+fn restoreEntry(f: *ir.Func, first: u32) -> void {
+    const moved = f.*.entry
+    if moved == first { return }
+    // Where the entry's one edge stands (cut left it a jump, or endBehind
+    // a trap: none then), before the other block's edges get the entry's
+    // old number.
+    var entry_edge: u32 = NONE32
+    if ir.succCount(f, moved) != 0 {
+        const target = ir.succ(f, moved, 0)
+        entry_edge = f.*.blocks[target].preds + ir.findPred(f, target, moved, 0) * 2
+    }
+    const kept = f.*.blocks[moved]
+    f.*.blocks[moved] = f.*.blocks[first]
+    f.*.blocks[first] = kept
+    f.*.entry = first
+    // `first`'s old content stands at `moved`: its nodes, the edges out
+    // of it, those into it.
+    var at = f.*.blocks[moved].first
+    while at != NONE32 {
+        f.*.nodes[at].block = moved
+        at = f.*.nodes[at].next
+    }
+    const count = ir.succCount(f, moved)
+    var index: u32 = 0
+    while index < count {
+        var to = ir.succ(f, moved, index)
+        if to == first { to = moved }
+        const start = f.*.blocks[to].preds
+        var k: u32 = 0
+        while k < f.*.blocks[to].predCount {
+            const edge = start + k * 2
+            if edge != entry_edge && f.*.edges[edge] == first && f.*.edges[edge + 1] == index { f.*.edges[edge] = moved }
+            k += 1
+        }
+        index += 1
+    }
+    if entry_edge != NONE32 { f.*.edges[entry_edge] = first }
+    at = f.*.blocks[first].first
+    while at != NONE32 {
+        f.*.nodes[at].block = first
+        at = f.*.nodes[at].next
+    }
+    var k: u32 = 0
+    while k < f.*.blocks[moved].predCount {
+        ir.setSucc(f, ir.predBlock(f, moved, k), ir.predIndex(f, moved, k), moved)
+        k += 1
+    }
+    f.*.valid = 0
+}
+
+// --- parameters passed in memory ---
+//
+// The callee reads them as objects above its frame (O_INCOMING, the
+// first word at rbp + 16). In its caller they are objects like the
+// body's others, in one area that keeps their places to each other;
+// each is written from the call's words when the body is entered, and
+// the passes over objects take that apart as they do any copy.
+
+fn isIncoming(src: *ir.Func, o: u32) -> bool {
+    return src.*.objects[o].flags & (ir.O_INCOMING | ir.O_DEAD) == ir.O_INCOMING
+}
+
+// Where an incoming object starts in the area of the stack's words.
+fn incomingAt(src: *ir.Func, o: u32) -> i64 { return 0 - src.*.objects[o].fixed - 16 }
+
+fn ownIncoming(f: *ir.Func, src: *ir.Func, c: *summary.Copy, bytes: u32) -> void {
+    const area = ((f.*.frame + 15) & ~@intCast(u64, 15)) + ((@intCast(u64, bytes) + 15) & ~@intCast(u64, 15))
+    f.*.frame = area
+    var o: u32 = 0
+    while o < src.*.objectCount {
+        if isIncoming(src, o) {
+            const object = &f.*.objects[c.*.objects[o]]
+            object.*.fixed = @bitCast(i64, area) - incomingAt(src, o)
+            object.*.flags &= ~ir.O_INCOMING
+            // (Apart from every other the object is one like any; two
+            // that lie over each other stay memory.)
+            var alone = true
+            var other: u32 = 0
+            while other < src.*.objectCount {
+                if other != o && isIncoming(src, other) && incomingAt(src, other) < incomingAt(src, o) + @intCast(i64, src.*.objects[o].bytes) && incomingAt(src, o) < incomingAt(src, other) + @intCast(i64, src.*.objects[other].bytes) { alone = false }
+                other += 1
+            }
+            if alone { object.*.flags &= ~ir.O_PINNED }
+        }
+        o += 1
+    }
+}
+
+fn storeIncoming(f: *ir.Func, src: *ir.Func, c: *summary.Copy, entry: u32, before: u32, words: [*]u32) -> void {
+    var o: u32 = 0
+    while o < src.*.objectCount {
+        if isIncoming(src, o) {
+            const start = @intCast(u32, incomingAt(src, o))
+            const end = start + src.*.objects[o].bytes
+            const place = ir.add(f, entry, before, ops.OADDR, ops.T_I64, c.*.objects[o], 0, NONE32)
+            var at = start
+            while at < end {
+                // (A piece of one word: all of it, or what of it is the
+                // object's.)
+                var width: u32 = 8
+                while width > end - at || at & (width - 1) != 0 { width /= 2 }
+                var value = asType(f, entry, before, words[at / 8], ops.T_I64)
+                if at & 7 != 0 { value = ir.add(f, entry, before, ops.SHR, ops.T_I64, value, ir.constant(f, entry, before, ops.T_I64, @intCast(u64, at & 7) * 8), NONE32) }
+                const store = ir.add(f, entry, before, ops.STORE, ops.T_NONE, place, NONE32, value)
+                const access = ir.addMem(f, @intCast(i32, at - start), 0, @intCast(u8, width), 0, ir.CLS_WORLD)
+                f.*.nodes[store].aux = access
+                at += width
+            }
+        }
+        o += 1
+    }
+}
+
 // The call node `call` of f replaced by `body` (a callee's summary).
 // The caller has asked `fits` (run does); the site's block is cut, the
-// body's blocks added, the call gone.
-pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
+// body's blocks added, the call gone. `r` has the readers of a call of
+// two words.
+pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary, r: *Sites) -> void {
     const src = summary.view(body.*.body)
     const s = f.*.session
     const b = f.*.nodes[call].block
@@ -215,27 +668,13 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
     const site_freq = f.*.blocks[b].freq
     const site_depth = f.*.blocks[b].depth
     const site_flags = f.*.blocks[b].flags
-    // The rest of the block, behind the call, into a block of its own:
-    // the edges out of b leave from there.
-    const rest = ir.newBlock(f)
-    f.*.blocks[rest].freq = site_freq
-    f.*.blocks[rest].depth = site_depth
-    f.*.blocks[rest].flags = site_flags & ir.B_COLD
-    const exits = ir.succCount(f, b)
-    var index: u32 = 0
-    while index < exits {
-        const to = ir.succ(f, b, index)
-        const k = ir.findPred(f, to, b, index)
-        if k != NONE32 { f.*.edges[f.*.blocks[to].preds + k * 2] = rest }
-        index += 1
-    }
-    var at = f.*.nodes[call].next
-    while at != NONE32 {
-        const next = f.*.nodes[at].next
-        ir.unlink(f, at)
-        ir.insert(f, rest, NONE32, at)
-        at = next
-    }
+    // The block is cut before the call: what stands before it goes into a
+    // block of its own, which takes b's phis and the edges into b; b
+    // keeps the rest and the edges out of it. (The front is moved, not
+    // the rest: the sites of a block are taken in their order, so a node
+    // is moved once, however many calls the block holds.)
+    const front = cut(f, b, call)
+    const rest = b
     // The body.
     var c: summary.Copy = undefined
     const record = ir.list(f, summary.SITE_WORDS)
@@ -257,30 +696,43 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
     const first_block = f.*.blockCount
     summary.copyBody(f, src, &c)
     const entry = c.blocks[src.*.entry]
+    const mlx = f.*.abi == client.ABI_MLX
+    if mlx { framePlaces(f, c.objectBase) }
     // Frequencies and depths in the caller's terms.
     var nb = first_block
     while nb < f.*.blockCount {
         const blk = &f.*.blocks[nb]
         blk.*.freq = @intCast(u32, (@intCast(u64, blk.*.freq) * @intCast(u64, site_freq) / 1024) & 0xFFFFFFF)
         if blk.*.freq == 0 { blk.*.flags |= ir.B_COLD }
+        blk.*.flags |= site_flags & ir.B_RARE
         const depth = @intCast(u32, blk.*.depth) + @intCast(u32, site_depth)
         blk.*.depth = if depth > 255 { 255 } else { @intCast(u8, depth) }
         nb += 1
     }
-    // The parameters are the arguments.
+    // The parameters are the arguments: the registers' by class and
+    // number, the stack's words in their order.
     var ints: [8]u32 = undefined
     var floats: [8]u32 = undefined
     var int_count: u32 = 0
     var float_count: u32 = 0
+    var word_count: u32 = 0
+    var words: [*]u32 = undefined
+    if body.*.stackBytes != 0 {
+        unsafe { words = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.calls[record_id].argCount) + 1) * 4, 4)) }
+    }
     var k: u32 = 0
     while k < f.*.calls[record_id].argCount {
         const arg = ir.resolve(f, f.*.lists[f.*.calls[record_id].args + k])
-        if isFloat(f.*.nodes[arg].ty) {
-            if float_count < 8 { floats[float_count] = arg }
+        const float_class = isFloat(f.*.nodes[arg].ty)
+        if float_class && float_count < 8 {
+            floats[float_count] = arg
             float_count += 1
-        } else {
-            if int_count < 8 { ints[int_count] = arg }
+        } else if !float_class && int_count < 6 {
+            ints[int_count] = arg
             int_count += 1
+        } else {
+            if body.*.stackBytes != 0 { words[word_count] = arg }
+            word_count += 1
         }
         k += 1
     }
@@ -288,26 +740,44 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
     while k < src.*.paramCount {
         const p = c.nodes[src.*.lists[src.*.params + k]]
         const number = f.*.nodes[p].a
-        const arg = if f.*.nodes[p].flags == 2 { floats[number & 7] } else { ints[number & 7] }
-        ir.forward(f, p, arg)
+        const float_class = f.*.nodes[p].flags == 2
+        const ty = f.*.nodes[p].ty
+        const arg = if float_class { floats[number & 7] } else { ints[number & 7] }
+        // (In its own place: what converts it stands before its readers.)
+        ir.forward(f, p, asType(f, f.*.nodes[p].block, p, arg, ty))
         k += 1
     }
+    const before = ir.firstNonPhi(f, entry)
     // The body's objects live from its entry to its returns.
     // (Those with a place of the frame: a slot is a value soon.)
+    if body.*.stackBytes != 0 { ownIncoming(f, src, &c, body.*.stackBytes) }
     var o = c.objectBase
-    const before = ir.firstNonPhi(f, entry)
     while o < f.*.objectCount {
         if f.*.objects[o].flags & ir.O_FRAME != 0 { const live = ir.add(f, entry, before, ops.OBJLIVE, ops.T_NONE, o, NONE32, NONE32) }
         o += 1
     }
+    if body.*.stackBytes != 0 { storeIncoming(f, src, &c, entry, before, words) }
     // The returns jump to the rest; their values meet there.
     var returns: u32 = 0
     var one_a: u32 = NONE32
     var one_b: u32 = NONE32
+    // Mlx's results of more than two words: by returning block and word
+    // what the `retword` said.
+    const more = if mlx && call_ty == ops.T_TUPLE { @intCast(u32, f.*.calls[record_id].words) } else { 0 }
+    const blocks = f.*.blockCount - first_block
+    var further: [*]u32 = undefined
+    if more > 2 {
+        unsafe { further = @ptrCast([*]u32, ir.alloc(s, @intCast(usize, blocks * more) * 4, 4)) }
+        k = 0
+        while k < blocks * more {
+            further[k] = NONE32
+            k += 1
+        }
+    }
     nb = first_block
     while nb < f.*.blockCount {
         const t = f.*.blocks[nb].last
-        if nb != rest && t != NONE32 && f.*.nodes[t].op == ops.RET {
+        if t != NONE32 && f.*.nodes[t].op == ops.RET {
             o = c.objectBase
             while o < f.*.objectCount {
                 if f.*.objects[o].flags & ir.O_FRAME != 0 { const dead = ir.add(f, nb, t, ops.OBJDEAD, ops.T_NONE, o, NONE32, NONE32) }
@@ -315,6 +785,15 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
             }
             one_a = f.*.nodes[t].a
             one_b = f.*.nodes[t].b
+            var before_ret = f.*.nodes[t].prev
+            while mlx && before_ret != NONE32 {
+                const said = f.*.nodes[before_ret]
+                if said.op == ops.RETWORD {
+                    if said.b < more { further[(nb - first_block) * more + said.b] = said.a }
+                    ir.unlink(f, before_ret)
+                } else if said.op != ops.OBJDEAD { break }
+                before_ret = said.prev
+            }
             // (Kept in the node until the phis are made: c holds the
             // second word meanwhile.)
             const n = &f.*.nodes[t]
@@ -329,80 +808,94 @@ pub fn inlineAt(f: *ir.Func, call: u32, body: *const client.Summary) -> void {
         }
         nb += 1
     }
-    var value_a: u32 = one_a
-    var value_b: u32 = one_b
-    if returns > 1 {
-        if one_a != NONE32 { value_a = ir.addPhi(f, rest, f.*.nodes[ir.resolve(f, one_a)].ty) }
-        if one_b != NONE32 { value_b = ir.addPhi(f, rest, f.*.nodes[ir.resolve(f, one_b)].ty) }
+    // (What nothing reads is not joined.)
+    var value_a: u32 = NONE32
+    var value_b: u32 = NONE32
+    if call_ty != ops.T_NONE {
+        value_a = one_a
+        if call_ty == ops.T_TUPLE { value_b = one_b }
     }
+    const join_a = returns > 1 && value_a != NONE32
+    const join_b = returns > 1 && value_b != NONE32
+    if join_a { value_a = ir.addPhi(f, rest, f.*.nodes[ir.resolve(f, one_a)].ty) }
+    if join_b { value_b = ir.addPhi(f, rest, f.*.nodes[ir.resolve(f, one_b)].ty) }
     k = 0
     while k < f.*.blocks[rest].predCount {
         const from = ir.predBlock(f, rest, k)
         const n = &f.*.nodes[f.*.blocks[from].last]
-        if returns > 1 {
-            if one_a != NONE32 { ir.setPhiArg(f, value_a, k, n.*.b) }
-            if one_b != NONE32 { ir.setPhiArg(f, value_b, k, n.*.c) }
-        }
+        if join_a { ir.setPhiArg(f, value_a, k, n.*.b) }
+        if join_b { ir.setPhiArg(f, value_b, k, n.*.c) }
         n.*.b = NONE32
         n.*.c = NONE32
         k += 1
     }
+    if returns != 0 {
+        // (What a return does not give, nothing reads: zero.)
+        var word: u32 = 2
+        while word < more {
+            var value: u32 = NONE32
+            if returns > 1 { value = ir.addPhi(f, rest, ops.T_I64) }
+            k = 0
+            while k < f.*.blocks[rest].predCount {
+                const from = ir.predBlock(f, rest, k)
+                var given = further[(from - first_block) * more + word]
+                if given == NONE32 { given = ir.constant(f, from, f.*.blocks[from].last, ops.T_I64, 0) }
+                if returns > 1 { ir.setPhiArg(f, value, k, given) } else { value = given }
+                k += 1
+            }
+            // (By word from here on.)
+            further[word] = value
+            word += 1
+        }
+    }
     // The call's readers read the results; the call goes; b enters the
     // body.
-    if returns == 0 {
-        // (The body never returns: the rest is not reached. What reads
+    if returns == 0 || call_ty == ops.T_NONE {
+        // (A body that never returns: the rest is not reached. What reads
         // the call there goes with it.)
         ir.unlink(f, call)
     } else if call_ty == ops.T_TUPLE {
-        var nb2: u32 = 0
-        while nb2 < f.*.blockCount {
-            if f.*.blocks[nb2].flags & ir.B_DEAD == 0 {
-                var walk = f.*.blocks[nb2].first
-                while walk != NONE32 {
-                    const next = f.*.nodes[walk].next
-                    if f.*.nodes[walk].op == ops.PROJ && ir.resolve(f, f.*.nodes[walk].a) == call { ir.forward(f, walk, if f.*.nodes[walk].b == 0 { value_a } else { value_b }) }
-                    walk = next
-                }
-            }
-            nb2 += 1
+        var reader = if call < r.*.readerCap { r.*.readers[call] } else { NONE32 }
+        while reader != NONE32 {
+            const next = r.*.readers[reader]
+            const ty = f.*.nodes[reader].ty
+            const which = f.*.nodes[reader].b
+            var word = if which == 0 { value_a } else if which == 1 { value_b } else { further[which] }
+            // (What is made here goes first in the rest, asked anew each
+            // time: the reader itself may be what stands there.)
+            const behind = ir.firstNonPhi(f, rest)
+            word = if word == NONE32 { ir.constant(f, rest, behind, ty, 0) } else { asType(f, rest, behind, ir.resolve(f, word), ty) }
+            ir.forward(f, reader, word)
+            reader = next
         }
         ir.unlink(f, call)
-    } else if call_ty != ops.T_NONE && value_a != NONE32 {
-        ir.forward(f, call, value_a)
     } else {
-        ir.unlink(f, call)
+        const behind = ir.firstNonPhi(f, rest)
+        const word = if value_a == NONE32 { ir.constant(f, rest, behind, call_ty, 0) } else { asType(f, rest, behind, ir.resolve(f, value_a), call_ty) }
+        ir.forward(f, call, word)
     }
-    const jump = ir.add(f, b, NONE32, ops.BR, ops.T_NONE, entry, NONE32, NONE32)
-    const edge = ir.addPred(f, entry, b, 0)
+    const jump = ir.add(f, front, NONE32, ops.BR, ops.T_NONE, entry, NONE32, NONE32)
+    const edge = ir.addPred(f, entry, front, 0)
     f.*.valid = 0
-    const unused = first_node
-    const quiet = s
 }
 
-// Whether a tuple call is read only through `proj` (its two words taken
-// apart), so that the results of an inlined body can stand for it.
-fn onlyProjected(f: *ir.Func, call: u32) -> bool {
-    var b: u32 = 0
-    while b < f.*.blockCount {
-        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
-            var at = f.*.blocks[b].first
-            while at != NONE32 {
-                const n = &f.*.nodes[at]
-                if n.*.op != ops.PROJ {
-                    const values = ir.valueCount(f, at)
-                    var k: u32 = 0
-                    while k < values {
-                        const v = ir.value(f, at, k)
-                        if v != NONE32 && ir.resolve(f, v) == call { return false }
-                        k += 1
-                    }
-                }
-                at = n.*.next
-            }
+// The objects of a body of Mlx (from `first` on) that are more than a
+// word get places as an inlined body of the C front end's has, below the
+// caller's: so the bodies of calls made one after the other share them
+// (x86/frame.mlx).
+fn framePlaces(f: *ir.Func, first: u32) -> void {
+    var o = first
+    while o < f.*.objectCount {
+        const object = &f.*.objects[o]
+        if object.*.flags & (ir.O_FRAME | ir.O_DEAD | ir.O_INCOMING) == 0 && object.*.bytes > 8 {
+            f.*.frame = ((f.*.frame + 15) & ~@intCast(u64, 15)) + ((@intCast(u64, object.*.bytes) + 15) & ~@intCast(u64, 15))
+            object.*.flags |= ir.O_FRAME
+            object.*.fixed = @bitCast(i64, f.*.frame)
+            object.*.lirBytes = @intCast(u64, object.*.bytes)
+            object.*.lirAlign = 8
         }
-        b += 1
+        o += 1
     }
-    return true
 }
 
 // The bytes of the frame inlined bodies may bring with BACKEND_LIR. The
@@ -423,155 +916,178 @@ fn placesOf(f: *ir.Func) -> u64 {
     return bytes
 }
 
+// The bytes of the frame one body, and all bodies of a function, may
+// bring to a function of Mlx: a program's threads have the stacks its
+// source gave them, and a function that calls itself holds in every
+// turn what it was given.
+const MLX_PLACES: u64 = 256
+const MLX_ALL_PLACES: u64 = 1024
+
+// The bytes of a body of Mlx's objects.
+fn objectBytes(f: *ir.Func) -> u64 {
+    var bytes: u64 = 0
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        const object = &f.*.objects[o]
+        if object.*.flags & ir.O_DEAD == 0 { bytes += (@intCast(u64, object.*.bytes) + 15) & ~@intCast(u64, 15) }
+        o += 1
+    }
+    return bytes
+}
+
+const TAKES: usize = 0xFFFF
+
+// Whether the site takes the callee's body: TAKES (sum holds it), or the
+// reason it stays a call. `room`: how much the function may still grow;
+// `far`: it has grown a good deal more than that already.
+fn judge(f: *ir.Func, call: u32, sites: *Sites, sum: *client.Summary, room: u32, far: bool, brought: u64, most: *u32) -> usize {
+    const s = f.*.session
+    const record = &f.*.calls[f.*.nodes[call].aux]
+    const sym = &f.*.syms[record.*.sym]
+    if record.*.flags & ir.C_NOINLINE != 0 { return R_NOINLINE }
+    var reason: usize = 0
+    if inChain(f, record.*.site, record.*.sym, &reason) { return reason }
+    // (The function itself.)
+    if f.*.client != 0 && sym.*.client == f.*.client { return R_RECURSION }
+    const state = s.*.client.summary(s.*.client.context, sym.*.client, sum)
+    if state == client.SUMMARY_BUSY { return R_RECURSION }
+    if state != client.SUMMARY_BODY || sum.*.body == 0 { return R_NO_BODY }
+    if sum.*.flags & client.S_NOINLINE != 0 { return R_NOINLINE }
+    const src = summary.view(sum.*.body)
+    const unfit = fits(f, call, src, sum)
+    if unfit != 0 { return unfit }
+    if f.*.nodes[call].ty == ops.T_TUPLE && sites.*.readers[call] == WHOLE { return R_RESULT }
+    most.* = limit(f, call, sites, sum, src)
+    // Too large as it stands: what is left with these arguments? (The
+    // limit has the constants' bonus in it, for what they fold: what is
+    // left has to be within half of it.)
+    if sum.*.size > most.* && sum.*.size <= s.*.config.inlineFolded && decided(f, call, sum, src) {
+        const left = estimate.sizeAt(f, call, src)
+        const half = if most.* / 2 > s.*.config.inlineBase { most.* / 2 } else if most.* > s.*.config.inlineBase { s.*.config.inlineBase } else { most.* }
+        if left <= half { sum.*.size = left }
+    }
+    if sum.*.size > most.* { return if most.* <= s.*.config.inlineBase { R_COLD } else { R_SIZE } }
+    const mlx = f.*.abi == client.ABI_MLX
+    // (A small body is copied beyond the bound too, but one of Mlx with
+    // calls in it only a while: functions that call each other round
+    // about would be copied along every way through them.)
+    const small = sum.*.size <= s.*.config.inlineBase && (!mlx || sum.*.flags & client.S_LEAF != 0 || !far)
+    if sum.*.flags & client.S_ALWAYS == 0 && (mlx || !once(record, sum)) && sum.*.size > room && !small { return R_GROWTH }
+    if f.*.nodeCount + src.*.nodeCount + 64 > s.*.config.maxNodes { return R_GROWTH }
+    if mlx {
+        const places = objectBytes(src)
+        if places != 0 && (places > MLX_PLACES || brought + places > MLX_ALL_PLACES) { return R_FRAME }
+    } else if s.*.config.backend == client.BACKEND_LIR {
+        const places = placesOf(src)
+        if places != 0 && brought + places > LIR_PLACES { return R_FRAME }
+    }
+    if s.*.stats[ST_BASE + ST_INLINED] >= s.*.config.inlineLimit || s.*.fuel == 0 { return R_LIMIT }
+    return TAKES
+}
+
 // The calls of f whose callee has a body worth it, replaced. The number
-// inlined.
+// inlined. The second time (the driver comes again when the passes had
+// something to do behind the first) only the calls that became direct
+// since, with what comes with their bodies.
 pub fn run(f: *ir.Func) -> u32 {
     const s = f.*.session
     // (Into a function marked F_NOINLINE too: it is only not to go
     // elsewhere. One that reads its own frame is never here: import_lir
     // refuses lir.Opcode.frame_address, asm with operands is not in the
     // LIR.)
+    const again = f.*.flags & ir.F_VISITED != 0
+    if again && !opened(f) { return 0 }
+    f.*.flags |= ir.F_VISITED
     const m = ir.mark(s)
     // (Whatever an analysis before left in room given back since.)
     f.*.valid = 0
     cfg.frequencies(f)
     // The sites, in reverse postorder; a body's calls are added behind.
-    var capacity: u32 = 64
-    var sites: [*]u32 = undefined
-    unsafe { sites = @ptrCast([*]u32, ir.alloc(s, @intCast(usize, capacity) * 4, 4)) }
-    var site_count: u32 = 0
+    var table: Sites = undefined
+    const sites = &table
+    initSites(sites, f)
     var r: u32 = 0
     while r < f.*.rpoCount {
         var at = f.*.blocks[f.*.rpoOrder[r]].first
         while at != NONE32 {
-            if f.*.nodes[at].op == ops.CALL && f.*.calls[f.*.nodes[at].aux].sym != NONE32 {
-                if site_count == capacity {
-                    unsafe { sites = @ptrCast([*]u32, ir.grow(s, @ptrCast([*]u8, sites), @intCast(usize, capacity) * 4, @intCast(usize, capacity) * 8, 4)) }
-                    capacity *= 2
-                }
-                sites[site_count] = at
-                site_count += 1
-            }
+            note(sites, at, again)
             at = f.*.nodes[at].next
         }
         r += 1
     }
-    if site_count == 0 {
+    if sites.*.count == 0 {
+        // (No call was made direct: nothing of the function was made
+        // behind the mark.)
         ir.release(s, m)
         f.*.valid = 0
         return 0
     }
+    const first_entry = f.*.entry
     f.*.frame = summary.frameOf(f)
     const start_size = summary.size(f)
-    var bound = start_size * 2
-    if start_size + GROWTH_NODES > bound { bound = start_size + GROWTH_NODES }
-    var grown = start_size
+    const share = @intCast(u32, @intCast(u64, start_size) * @intCast(u64, s.*.config.inlineGrowth) / 100)
+    const mlx = f.*.abi == client.ABI_MLX
+    const least = if mlx { MLX_GROWTH_NODES } else { GROWTH_NODES }
+    const room = if share > least { share } else { least }
+    const traced = tracing(f)
+    var grown: u32 = 0
     var brought: u64 = 0
     var inlined: u32 = 0
+    var ended: u32 = 0
     var done: u32 = 0
-    while done < site_count {
-        const call = sites[done]
+    while done < sites.*.count {
+        const call = sites.*.sites[done]
         done += 1
         if f.*.nodes[call].op != ops.CALL || f.*.nodes[call].block == NONE32 { continue }
-        const record = &f.*.calls[f.*.nodes[call].aux]
-        if record.*.sym == NONE32 { continue }
-        const sym = &f.*.syms[record.*.sym]
+        // (Behind a call that never returns.)
+        if f.*.blocks[f.*.nodes[call].block].predCount == 0 && f.*.entry != f.*.nodes[call].block { continue }
+        const sym = &f.*.syms[f.*.calls[f.*.nodes[call].aux].sym]
         if sym.*.kind != ir.SYM_FUNC || sym.*.client == 0 { continue }
         count(s, ST_SITES)
-        if record.*.flags & ir.C_NOINLINE != 0 {
-            count(s, ST_REASON + R_NOINLINE)
-            continue
-        }
-        var reason: usize = 0
-        if inChain(f, record.*.site, record.*.sym, &reason) {
-            count(s, ST_REASON + reason)
-            continue
-        }
-        // (The function itself.)
-        if f.*.client != 0 && sym.*.client == f.*.client {
-            count(s, ST_REASON + R_RECURSION)
-            continue
-        }
         var sum: client.Summary = undefined
         sum.body = 0
-        const state = s.*.client.summary(s.*.client.context, sym.*.client, &sum)
-        if state == client.SUMMARY_BUSY {
-            count(s, ST_REASON + R_RECURSION)
-            continue
-        }
-        if state != client.SUMMARY_BODY || sum.body == 0 {
-            count(s, ST_REASON + R_NO_BODY)
-            continue
-        }
-        if sum.flags & client.S_NOINLINE != 0 {
-            count(s, ST_REASON + (if sum.flags & client.S_INCOMING != 0 { R_INCOMING } else { R_NOINLINE }))
-            continue
-        }
-        const src = summary.view(sum.body)
-        if !fits(f, call, src) {
-            count(s, ST_REASON + R_TYPES)
-            continue
-        }
-        if f.*.nodes[call].ty == ops.T_TUPLE && !onlyProjected(f, call) {
-            count(s, ST_REASON + R_RESULT)
-            continue
-        }
-        const most = limit(f, call, &sum, src)
-        if sum.size > most {
-            count(s, ST_REASON + (if most == s.*.config.inlineBase { R_COLD } else { R_SIZE }))
-            continue
-        }
-        if sum.flags & client.S_ALWAYS == 0 && grown + sum.size > bound && sum.size > s.*.config.inlineBase {
-            count(s, ST_REASON + R_GROWTH)
-            continue
-        }
-        if f.*.nodeCount + src.*.nodeCount + 64 > s.*.config.maxNodes {
-            count(s, ST_REASON + R_GROWTH)
-            continue
-        }
-        const places = if s.*.config.backend == client.BACKEND_LIR { placesOf(src) } else { @intCast(u64, 0) }
-        if places != 0 && brought + places > LIR_PLACES {
-            count(s, ST_REASON + R_FRAME)
-            continue
-        }
-        if s.*.stats[ST_BASE + ST_INLINED] >= s.*.config.inlineLimit || s.*.fuel == 0 {
-            count(s, ST_REASON + R_LIMIT)
+        sum.size = 0
+        var most: u32 = 0
+        const reason = judge(f, call, sites, &sum, if grown < room { room - grown } else { 0 }, grown > room + (start_size + room) / 4, brought, &most)
+        if traced { trace(f, call, sum.size, most, if reason == TAKES { "inlined" } else { reasonName(reason) }) }
+        if reason != TAKES {
+            count(s, ST_REASON + reason)
+            if sum.body != 0 && sum.flags & client.S_STAYS != 0 && endBehind(f, call) { ended += 1 }
             continue
         }
         if s.*.fuel != 0xFFFFFFFFFFFFFFFF { s.*.fuel -= 1 }
         const first_node = f.*.nodeCount
         const key = sym.*.client
-        inlineAt(f, call, &sum)
+        brought += if mlx { objectBytes(summary.view(sum.body)) } else { placesOf(summary.view(sum.body)) }
+        inlineAt(f, call, &sum, sites)
+        countCopy(sites, key)
         s.*.client.inlined(s.*.client.context, key)
         count(s, ST_INLINED)
         inlined += 1
-        grown += sum.size
-        brought += places
+        // (What the program orders is no growth of our choosing: a parser
+        // whose lexer is always_inline at thirty places would have no
+        // room left for the smallest accessor.)
+        if sum.flags & client.S_ALWAYS == 0 { grown += sum.size }
         // The body's own calls: sites of this run too.
         var id = first_node
         while id < f.*.nodeCount {
-            if f.*.nodes[id].op == ops.CALL && f.*.nodes[id].block != NONE32 && f.*.calls[f.*.nodes[id].aux].sym != NONE32 {
-                if site_count == capacity {
-                    unsafe { sites = @ptrCast([*]u32, ir.grow(s, @ptrCast([*]u8, sites), @intCast(usize, capacity) * 4, @intCast(usize, capacity) * 8, 4)) }
-                    capacity *= 2
-                }
-                sites[site_count] = id
-                site_count += 1
-            }
+            if f.*.nodes[id].block != NONE32 { note(sites, id, false) }
             id += 1
         }
     }
     // (Nothing of the function was made in the room behind the mark
-    // unless something was inlined.)
-    if inlined == 0 {
-        ir.release(s, m)
+    // unless something was inlined or a call made direct, which may need
+    // a symbol.)
+    if inlined == 0 && ended == 0 {
+        if sites.*.turned == 0 { ir.release(s, m) }
         f.*.valid = 0
         return 0
     }
     // The rest of a block behind a body that never returns is not
     // reached; forwarded values out of every operand.
+    restoreEntry(f, first_entry)
     const gone = clean.unreachable(f)
     ir.sweep(f)
     f.*.valid = 0
-    return inlined
+    return inlined + ended
 }

@@ -129,3 +129,53 @@ b2:
   v19: i64 = phi [b0.1: v4] [b1.1: v15]
   ret v19
 }
+func @shifted sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = sext32 v1
+  v3: i64 = const 0
+  v4: i64 = icmp.gt v2, v3
+  brif v4, b1, b2
+b1:
+  v5: i64 = phi [b0: v3] [b1: v12]
+  v6: i64 = phi [b0: v3] [b1: v10]
+  v7: i64 = const 5
+  v8: i64 = shl v5, v7
+  v9: i64 = xor v0, v8
+  v10: i64 = add v6, v9
+  v11: i64 = const 1
+  v13: i64 = add v5, v11
+  v12: i64 = sext32 v13
+  v14: i64 = icmp.lt v12, v2
+  brif v14, b1, b2
+b2:
+  v15: i64 = phi [b0.1: v3] [b1.1: v10]
+  ret v15
+}
+func @shift_stays sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = sext32 v1
+  v3: i64 = const 0
+  v4: i64 = icmp.gt v2, v3
+  brif v4, b1, b2
+b1:
+  v5: i64 = phi [b0: v3] [b1: v12]
+  v6: i64 = phi [b0: v3] [b1: v10]
+  v7: i64 = const 3
+  v8: i64 = shl v5, v7
+  v16: i64 = shl v7, v5
+  v17: i64 = xor v8, v16
+  v9: i64 = xor v0, v17
+  v10: i64 = add v6, v9
+  v11: i64 = const 1
+  v13: i64 = add v5, v11
+  v12: i64 = sext32 v13
+  v14: i64 = icmp.lt v12, v2
+  brif v14, b1, b2
+b2:
+  v15: i64 = phi [b0.1: v3] [b1.1: v10]
+  ret v15
+}
