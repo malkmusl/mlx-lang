@@ -207,6 +207,14 @@ and builds and runs the C test programs of `compiler/cc/tests` (with
 `--cpp` the C++ ones too) with `MLX_FX=1`, the verifier and the
 comparison after every pass.
 
+`tools/check_fx_random.sh [COUNT] [FIRST_SEED] [SIZE]` makes random C++
+programs (`tools/fx/random_program.py SEED [SIZE]`: small structs by
+value, bit-fields, floats, 128 bits, narrow types, volatile, atomics,
+`setjmp`, irreducible loops, varargs) and compares what they print from
+`MLX_FX=0`, 1 and 2, from a program of which one half went each way, and
+from `g++ -O0` where one is installed. A test program that a fault of fx
+came down to is `compiler/cc/tests/fx*.c`.
+
 ## The register allocation
 
 `ra/scan.mlx` (`allocate`) gives every operand of a machine function a
