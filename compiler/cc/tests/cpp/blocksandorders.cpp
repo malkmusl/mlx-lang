@@ -11,11 +11,13 @@
 #include <cstdio>
 #include <cstring>
 #include <list>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <sys/resource.h>
 
 static uint64_t state = 88172645463325252ull;
 static unsigned rnd() { state ^= state << 13; state ^= state >> 7; state ^= state << 17; return (unsigned)(state >> 11); }
@@ -29,6 +31,37 @@ struct Base { Base() {} int a = 1; char b = 2; };
 struct Derived : Base { char c = 9; };
 struct Plain { int key; short order; char tail; };
 struct Wide { long a[5]; };
+
+// Two arrays sorted as one: the iterator's reference is a stand-in that
+// assigns through to both, and only its value_type holds an element.
+struct Pair { int key, tag; };
+struct Both {
+    int *key, *tag;
+    operator Pair() const { return { *key, *tag }; }
+    const Both &operator=(const Both &o) const { *key = *o.key; *tag = *o.tag; return *this; }
+    const Both &operator=(const Pair &o) const { *key = o.key; *tag = o.tag; return *this; }
+    Both(int *key, int *tag) : key(key), tag(tag) {}
+    Both(const Both &) = default;
+    friend void swap(Both a, Both b) { std::swap(*a.key, *b.key); std::swap(*a.tag, *b.tag); }
+};
+struct BothAt {
+    typedef Pair value_type; typedef ptrdiff_t difference_type; typedef Both reference; typedef void pointer; typedef std::random_access_iterator_tag iterator_category;
+    int *key, *tag;
+    Both operator*() const { return Both(key, tag); }
+    BothAt &operator++() { ++key; ++tag; return *this; } BothAt &operator--() { --key; --tag; return *this; }
+    BothAt operator++(int) { BothAt was = *this; ++*this; return was; } BothAt operator--(int) { BothAt was = *this; --*this; return was; }
+    BothAt &operator+=(ptrdiff_t n) { key += n; tag += n; return *this; } BothAt &operator-=(ptrdiff_t n) { return *this += -n; }
+    BothAt operator+(ptrdiff_t n) const { return { key + n, tag + n }; } BothAt operator-(ptrdiff_t n) const { return { key - n, tag - n }; }
+    ptrdiff_t operator-(const BothAt &o) const { return key - o.key; }
+    bool operator==(const BothAt &o) const { return key == o.key; } bool operator!=(const BothAt &o) const { return key != o.key; }
+    bool operator<(const BothAt &o) const { return key < o.key; } bool operator<=(const BothAt &o) const { return key <= o.key; }
+    bool operator>(const BothAt &o) const { return key > o.key; } bool operator>=(const BothAt &o) const { return key >= o.key; }
+};
+struct ByKey {
+    static int key(const Pair &v) { return v.key; }
+    static int key(const Both &v) { return *v.key; }
+    template <class A, class B> bool operator()(const A &a, const B &b) const { return key(a) < key(b); }
+};
 
 template <class T> static void overlaps() {
     for (int n = 0; n < 40; n++) for (int shift = 0; shift < 5; shift++) {
@@ -96,12 +129,16 @@ int main() {
     CHECK(Counted::alive == 0);
     { std::vector<int> v = { 1, 2, 3, 4, 5, 6, 7, 8 }; v.push_back(v[0]); CHECK(v.back() == 1); v.insert(v.begin(), v[3]); CHECK(v[0] == 4); v.assign((size_t)20, v[1]); CHECK(v.size() == 20 && v[19] == 1); std::list<int> l = { 7, 8, 9 }; v.assign(l.begin(), l.end()); CHECK(v.size() == 3 && v[2] == 9); std::vector<int> w(l.begin(), l.end()); CHECK(w == v); w[1] = 0; CHECK(w != v); std::vector<int> none, more(none); CHECK(none == more && more.empty()); int t[3] = { 3, 2, 1 }; v.assign(t, t + 3); CHECK(v[0] == 3 && v.size() == 3); v.assign(t, t); CHECK(v.empty()); std::vector<char> b((size_t)5, 'q'); b.resize(9, 'r'); CHECK(b[4] == 'q' && b[8] == 'r'); std::vector<std::unique_ptr<int>> u; for (int i = 0; i < 9; i++) u.push_back(std::make_unique<int>(i)); u.erase(u.begin()); CHECK(*u[7] == 8); }
 
+    { std::vector<int> v = { 5, 6, 7, 8 }; v.shrink_to_fit(); v.resize(100, v[0]); for (int i = 4; i < 100; i++) CHECK(v[(size_t)i] == 5); v.assign(v.begin() + 1, v.end()); CHECK(v.size() == 99 && v[0] == 6 && v[2] == 8 && v[3] == 5); }
+
     // The orders.
     for (int n = 0; n < 140; n++) for (unsigned few : { 3u, 1000000u }) {
         std::vector<int> v = some<int>(n, few), sorted = v, s = v;
         for (size_t i = 1; i < sorted.size(); i++) for (size_t k = i; k > 0 && sorted[k] < sorted[k - 1]; k--) std::swap(sorted[k], sorted[k - 1]);
         std::sort(s.begin(), s.end()); CHECK(s == sorted);
         s = v; std::stable_sort(s.begin(), s.end()); CHECK(s == sorted);
+        s = v; std::sort(s.rbegin(), s.rend()); std::reverse(s.begin(), s.end()); CHECK(s == sorted);
+        s = v; std::stable_sort(s.rbegin(), s.rend()); std::reverse(s.begin(), s.end()); CHECK(s == sorted);
         for (int m = 0; m <= n; m += 1 + n / 7) {
             s = v; std::partial_sort(s.begin(), s.begin() + m, s.end()); CHECK(std::equal(s.begin(), s.begin() + m, sorted.begin())); std::sort(s.begin(), s.end()); CHECK(s == sorted);
             s = v; std::nth_element(s.begin(), s.begin() + m, s.end());
@@ -121,6 +158,47 @@ int main() {
     }
     CHECK(Counted::alive == 0);
     { std::vector<Wide> w; for (long i = 0; i < 100; i++) w.push_back({ { i * 37 % 100, i, 0, 0, i } }); std::stable_sort(w.begin(), w.end(), [](const Wide &a, const Wide &b) { return a.a[0] < b.a[0]; }); for (long i = 0; i < 100; i++) CHECK(w[(size_t)i].a[0] == i && w[(size_t)i].a[1] == w[(size_t)i].a[4]); }
+    for (int n : { 2, 9, 16, 17, 40, 200 }) for (int op = 0; op < 4; op++) {
+        int key[200], tag[200]; long sum = 0, want = 0;
+        for (int i = 0; i < n; i++) { key[i] = i * 37 % 53; tag[i] = key[i] * 1000 + i; want += tag[i]; }
+        BothAt first = { key, tag }, last = { key + n, tag + n };
+        if (op == 0) std::sort(first, last, ByKey()); else if (op == 1) std::stable_sort(first, last, ByKey()); else if (op == 2) std::partial_sort(first, first + n / 2, last, ByKey()); else std::nth_element(first, first + n / 2, last, ByKey());
+        for (int i = 0; i < n; i++) { sum += tag[i]; CHECK(tag[i] / 1000 == key[i]); if (i > 0 && op < 2) CHECK(op == 0 ? key[i - 1] <= key[i] : tag[i - 1] < tag[i]); }
+        CHECK(sum == want);
+    }
+    // Comparisons that agree with nothing: no element lost, none from outside.
+    for (int kind = 0; kind < 5; kind++) for (int n = 0; n < 200; n += 7) for (int op = 0; op < 4; op++) {
+        std::vector<int> v(n + 32, -1); for (int i = 0; i < n; i++) v[(size_t)(16 + i)] = i;
+        auto odd = [kind](int a, int b) { return kind == 0 ? false : kind == 4 ? true : kind == 1 ? ((a ^ b) & 4) != 0 : kind == 2 ? (a * 7919 + b) % 3 == 0 : (rnd() & 1) != 0; };
+        int *first = v.data() + 16, *last = first + n;
+#ifdef __mlxcc__
+        if (op == 0) std::sort(first, last, odd); else if (op == 1) std::stable_sort(first, last, odd); else if (op == 2) std::partial_sort(first, first + n / 3, last, odd); else std::nth_element(first, first + n / 3, last, odd);
+#else
+        (void)odd; // (libstdc++ leaves the range with these.)
+#endif
+        std::vector<char> seen((size_t)n); for (int i = 0; i < 16; i++) CHECK(v[(size_t)i] == -1 && last[i] == -1);
+        for (int *at = first; at != last; ++at) CHECK(*at >= 0 && *at < n && !seen[(size_t)*at]++);
+    }
+    // No shape that makes selecting quadratic: rising then falling.
+    { static long asked; auto count = [](int a, int b) { asked++; return a < b; }; std::vector<int> v; for (int i = 0; i < 20000; i++) v.push_back(i < 10000 ? i : 20000 - i); std::vector<int> w = v; std::nth_element(w.begin(), w.begin() + 10000, w.end(), count); CHECK(asked < 600000); asked = 0; w = v; std::partial_sort(w.begin(), w.begin() + 10, w.end(), count); CHECK(asked < 400000);
+      // Nor one made for it (McIlroy's: the answers are chosen so that the pivots are the worst).
+      for (int nth = 0; nth < 4000; nth += 333) {
+          std::vector<int> value(4000, 4000), order; for (int i = 0; i < 4000; i++) order.push_back(i); int solid = 0, candidate = 0; asked = 0;
+          auto worst = [&](int x, int y) { asked++; if (value[(size_t)x] == 4000 && value[(size_t)y] == 4000) value[(size_t)(x == candidate ? x : y)] = solid++; if (value[(size_t)x] == 4000) candidate = x; else if (value[(size_t)y] == 4000) candidate = y; return value[(size_t)x] < value[(size_t)y]; };
+          std::nth_element(order.begin(), order.begin() + nth, order.end(), worst); CHECK(asked < 400000);
+          for (int i = 3999; i >= 0; i--) if (value[(size_t)i] == 4000) value[(size_t)i] = solid++;
+          asked = 0; std::vector<int> plain(4000); for (int i = 0; i < 4000; i++) plain[(size_t)i] = i;
+          std::nth_element(value.begin(), value.begin() + nth, value.end(), count); CHECK(asked < 400000 && value[(size_t)nth] == nth);
+          for (int i = 0; i < 4000; i++) if (i < nth ? value[(size_t)i] > nth : value[(size_t)i] < nth) { CHECK(!"nth_element of the worst"); break; }
+          std::sort(value.begin(), value.end()); CHECK(value == plain);
+      } }
+    // The trees' searches, against a sorted array.
+    for (int round = 0; round < 50; round++) {
+        std::multimap<int, int> m; std::vector<int> v; for (int i = 0; i < round * 3; i++) { int k = (int)(rnd() % 40); m.insert({ k, i }); v.insert(std::upper_bound(v.begin(), v.end(), k), k); }
+        for (int k = -1; k < 42; k++) { CHECK(std::distance(m.begin(), m.lower_bound(k)) == std::lower_bound(v.begin(), v.end(), k) - v.begin()); CHECK(std::distance(m.begin(), m.upper_bound(k)) == std::upper_bound(v.begin(), v.end(), k) - v.begin()); }
+    }
+    // stable_sort's room is given back.
+    { std::vector<int> v; for (int i = 0; i < 200000; i++) v.push_back((i + 100000) % 200000); struct rusage before, after; getrusage(RUSAGE_SELF, &before); for (int i = 0; i < 300; i++) { std::vector<int> w = v; std::stable_sort(w.begin(), w.end()); CHECK(w[7] == 7); } getrusage(RUSAGE_SELF, &after); CHECK(after.ru_maxrss - before.ru_maxrss < 40000); }
 
     // Searches.
     { std::string s = "abcabcabd"; CHECK(s.find("abd") == 6 && s.find("") == 0 && s.find("", 9) == 9 && s.find("", 10) == std::string::npos && s.find("abd", 7) == std::string::npos && s.find("abcabcabdx") == std::string::npos && s.find(s) == 0 && s.find('d') == 8 && s.find('d', 9) == std::string::npos && s.find('a', 100) == std::string::npos && s.find("c", std::string::npos) == std::string::npos);
@@ -132,7 +210,8 @@ int main() {
     for (long x : { 0L, 9L, 10L, 99L, 100L, 101L, 999L, 1000L, -1L, -10L, -100L, (long)INT_MAX, (long)INT_MIN, LONG_MAX, LONG_MIN }) { char want[32]; snprintf(want, sizeof want, "%ld", x); CHECK(std::to_string(x) == want && std::to_string((int)x) == std::to_string((long)(int)x)); snprintf(want, sizeof want, "%lu", (unsigned long)x); CHECK(std::to_string((unsigned long)x) == want); }
     for (int i = 0; i < 20000; i++) { long x = (long)(((unsigned long)rnd() << 32 | rnd()) >> (rnd() % 64)); if (i & 1) x = -x; char want[32], got[32]; int n = snprintf(want, sizeof want, "%ld", x); auto r = std::to_chars(got, got + n, x); if (r.ec != std::errc() || r.ptr != got + n || memcmp(got, want, (size_t)n)) { CHECK(!"to_chars"); break; } if (std::to_chars(got, got + n - 1, x).ec != std::errc::value_too_large) { CHECK(!"to_chars without room"); break; } long back = 0; auto f = std::from_chars(want, want + n, back); if (f.ec != std::errc() || back != x || f.ptr != want + n) { CHECK(!"from_chars"); break; } }
     { unsigned long u = 7; const char most[] = "18446744073709551615", over[] = "18446744073709551616", longer[] = "00000000000000000000000000000012", much[] = "99999999999999999999999"; CHECK(std::from_chars(most, most + 20, u).ec == std::errc() && u == ULONG_MAX); u = 7; CHECK(std::from_chars(over, over + 20, u).ec == std::errc::result_out_of_range && u == 7); CHECK(std::from_chars(much, much + 23, u).ptr == much + 23 && u == 7); CHECK(std::from_chars(longer, longer + 32, u).ec == std::errc() && u == 12);
-      long l = 3; const char low[] = "-9223372036854775808", lower[] = "-9223372036854775809"; CHECK(std::from_chars(low, low + 20, l).ec == std::errc() && l == LONG_MIN); CHECK(std::from_chars(lower, lower + 20, l).ec == std::errc::result_out_of_range); unsigned char b = 1; const char byte[] = "256", hex[] = "ffffffffffffffff", hexer[] = "10000000000000000", rest[] = "12ab"; CHECK(std::from_chars(byte, byte + 3, b).ec == std::errc::result_out_of_range && b == 1); CHECK(std::from_chars(hex, hex + 16, u, 16).ec == std::errc() && u == ULONG_MAX); CHECK(std::from_chars(hexer, hexer + 17, u, 16).ec == std::errc::result_out_of_range); CHECK(std::from_chars(rest, rest + 4, u).ptr == rest + 2 && u == 12); CHECK(std::from_chars(rest + 2, rest + 4, u).ec == std::errc::invalid_argument); CHECK(std::from_chars(rest, rest, u).ec == std::errc::invalid_argument); char two[70]; CHECK(std::to_chars(two, two + 70, ULONG_MAX, 2).ptr == two + 64 && std::to_chars(two, two + 70, -255, 16).ptr == two + 3 && !memcmp(two, "-ff", 3)); }
+      long l = 3; const char low[] = "-9223372036854775808", lower[] = "-9223372036854775809"; CHECK(std::from_chars(low, low + 20, l).ec == std::errc() && l == LONG_MIN); CHECK(std::from_chars(lower, lower + 20, l).ec == std::errc::result_out_of_range); unsigned char b = 1; const char byte[] = "256", hex[] = "ffffffffffffffff", hexer[] = "10000000000000000", rest[] = "12ab"; CHECK(std::from_chars(byte, byte + 3, b).ec == std::errc::result_out_of_range && b == 1); CHECK(std::from_chars(hex, hex + 16, u, 16).ec == std::errc() && u == ULONG_MAX); CHECK(std::from_chars(hexer, hexer + 17, u, 16).ec == std::errc::result_out_of_range); CHECK(std::from_chars(rest, rest + 4, u).ptr == rest + 2 && u == 12); CHECK(std::from_chars(rest + 2, rest + 4, u).ec == std::errc::invalid_argument); CHECK(std::from_chars(rest, rest, u).ec == std::errc::invalid_argument); const char wide[] = "3w5e11264sgsf", wider[] = "3w5e11264sgsg", widest[] = "zzzzzzzzzzzzzz"; CHECK(std::from_chars(wide, wide + 13, u, 36).ec == std::errc() && u == ULONG_MAX); CHECK(std::from_chars(wider, wider + 13, u, 36).ec == std::errc::result_out_of_range && std::from_chars(widest, widest + 13, u, 36).ec == std::errc::result_out_of_range && std::from_chars(widest, widest + 14, u, 36).ptr == widest + 14); char two[70]; CHECK(std::to_chars(two, two + 70, ULONG_MAX, 2).ptr == two + 64 && std::to_chars(two, two + 70, -255, 16).ptr == two + 3 && !memcmp(two, "-ff", 3)); }
+    CHECK(std::to_string(LLONG_MAX) == "9223372036854775807" && std::to_string(LLONG_MIN) == "-9223372036854775808" && std::to_string(ULLONG_MAX) == "18446744073709551615" && std::to_string(0.5L) == "0.500000");
     printf("%zu %s\n", std::to_string(1e300).size(), std::to_string(-2.5).c_str());
     printf("%s, %d failures\n", failures ? "bad" : "good", failures);
     return failures != 0;

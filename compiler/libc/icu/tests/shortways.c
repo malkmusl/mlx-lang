@@ -5,23 +5,30 @@
 //     ucol_getSortKey's keys, which are made of the whole text: several
 //     locales, every attribute, texts that differ in a letter, a mark, a
 //     contraction's second letter, the length; numbers in the digits of
-//     five scripts, against their values too;
+//     five scripts, against their values too; collators of random rules
+//     (contractions, prefixes, expansions of any letter), and four
+//     threads that need one's table at the same moment;
 //   - unorm2_getDecomposition against the quick check, every code point;
 //   - unorm2_normalize, isNormalized and quickCheck (piece by piece)
 //     against unorm2_normalizeSecondAndAppend to nothing (the whole at
 //     once), every form, every room;
 //   - u_strToLower, u_strToUpper and u_strFoldCase (as they read) against
 //     themselves with rules of their own that do not concern the text (the
-//     long way), every code point and random texts;
+//     long way), every code point and random texts; into the text itself;
 //   - usearch over a text of 100,000 characters (it filled the call's arena
 //     at some 450), and its matches against each place looked at by
 //     ucol_strcoll.
 //
+// Texts end, and rooms, where memory does: a unit read or written behind
+// them is a crash.
+//
 // Prints how many comparisons agreed; exits 1 at the first that does not.
+#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unicode/ucol.h>
 #include <unicode/unorm2.h>
 #include <unicode/usearch.h>
@@ -49,6 +56,19 @@ static void fail(const char *what, const UChar *a, int na, const UChar *b, int n
     print("  b:", b, nb);
     exit(1);
 }
+
+// Room for `n` units with nothing behind it: the next page is not there.
+// (`which` of four such places, 64 KiB each.)
+static UChar *room(int which, int n) {
+    static char *places[4];
+    if (places[which] == NULL) {
+        places[which] = mmap(NULL, 69632, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (places[which] == MAP_FAILED || mprotect(places[which] + 65536, 4096, PROT_NONE) != 0) { printf("FAIL no memory\n"); exit(1); }
+    }
+    return (UChar *)(places[which] + 65536) - n;
+}
+
+static const UChar *atEnd(int which, const UChar *s, int n) { return memcpy(room(which, n), s, sizeof(UChar) * (size_t)n); }
 
 // Letters that marks, contractions, prefixes and tailorings are about.
 static const uint32_t FEW[] = {
@@ -96,7 +116,7 @@ static void compare(UCollator *c, const char *name, int identical, UChar *a, int
     static uint8_t ka[20000], kb[20000];
     int la = ucol_getSortKey(c, a, na, ka, sizeof ka), lb = ucol_getSortKey(c, b, nb, kb, sizeof kb);
     int keys = sign(memcmp(ka, kb, (size_t)(la < lb ? la : lb)));
-    int direct = ucol_strcoll(c, a, na, b, nb), turned = ucol_strcoll(c, b, nb, a, na);
+    int direct = ucol_strcoll(c, atEnd(0, a, na), na, atEnd(1, b, nb), nb), turned = ucol_strcoll(c, b, nb, a, na);
     if (direct != -turned) fail("ucol_strcoll turned around", a, na, b, nb);
     // (Texts of one NFD are told apart by the identical level alone.)
     if (keys != direct && !(identical && keys == 0)) {
@@ -172,16 +192,21 @@ static void normal(const UNormalizer2 *form, const char *name) {
             print("  whole:", whole, nw);
             fail(name, a, n, pieces, np);
         }
+        // Begun a few units before the text, over it.
+        int before = 1 + (int)next(4);
+        memcpy(pieces + before, a, sizeof(UChar) * (size_t)n);
+        if (unorm2_normalize(form, pieces + before, n, pieces, 8000 - before, &status) != nw || memcmp(whole, pieces, sizeof(UChar) * (size_t)nw) != 0) fail("normalized over the text", a, n, pieces, nw);
         int same = nw == n && memcmp(whole, a, sizeof(UChar) * (size_t)n) == 0;
-        if (unorm2_isNormalized(form, a, n, &status) != same || unorm2_quickCheck(form, a, n, &status) != (same ? UNORM_YES : UNORM_NO)) fail("unorm2_isNormalized", a, n, whole, nw);
+        const UChar *there = atEnd(0, a, n);
+        if (unorm2_isNormalized(form, there, n, &status) != same || unorm2_quickCheck(form, there, n, &status) != (same ? UNORM_YES : UNORM_NO)) fail("unorm2_isNormalized", a, n, whole, nw);
         // Every room: the length all the same, what fits as it is, and
         // nothing behind the room.
-        int room = (int)next((unsigned)nw + 1);
-        for (int i = 0; i < nw + 4; i++) pieces[i] = 0xEEEE;
+        int some = (int)next((unsigned)nw + 1), most = some;
+        UChar *out = room(1, some);
+        if (some > 0 && some < nw && whole[some - 1] >= 0xD800 && whole[some - 1] < 0xDC00) most--;
         status = U_ZERO_ERROR;
-        int short_ = unorm2_normalize(form, a, n, pieces, room, &status);
-        if (short_ != nw || (room < nw) != (status == U_BUFFER_OVERFLOW_ERROR)) fail("a short room", a, n, whole, nw);
-        for (int i = room; i < nw + 4; i++) if (pieces[i] != 0xEEEE) fail("written behind the room", a, n, whole, nw);
+        int length = unorm2_normalize(form, there, n, out, some, &status);
+        if (length != nw || (some < nw) != (status == U_BUFFER_OVERFLOW_ERROR) || memcmp(out, whole, sizeof(UChar) * (size_t)most) != 0) fail("a short room", a, n, whole, nw);
         agreed++;
     }
 }
@@ -210,6 +235,145 @@ static void numbers(const char *locale) {
                 compare(c, locale, 0, a, na, b, nb);
             }
     ucol_close(c);
+}
+
+// Tailorings made of rules: letters that go on from what is before them, or
+// into what is behind, in ways no locale's do.
+static UCollator *ruled(const UChar *rules, int n, int strength, int shifted) {
+    UErrorCode status = U_ZERO_ERROR;
+    UParseError at;
+    UCollator *c = ucol_openRules(rules, n, UCOL_DEFAULT, (UCollationStrength)strength, &at, &status);
+    if (shifted) ucol_setAttribute(c, UCOL_ALTERNATE_HANDLING, UCOL_SHIFTED, &status);
+    return U_FAILURE(status) ? NULL : c;
+}
+
+static int plain(UChar *s, const char *text) {
+    int n = 0;
+    for (; *text; text++) s[n++] = *text == '~' ? 0x301 : *text == '%' ? 0xE9 : (UChar)*text;
+    return n;
+}
+
+static int letters(UChar *s, int n, const uint32_t *few, int most) {
+    for (int count = 1 + (int)next((unsigned)most); count > 0; count--) n = put(s, n, few[next(10)]);
+    return n;
+}
+
+static void tailored(void) {
+    static const struct { const char *rules; int strength, shifted; const char *a, *b; int order; } cases[] = {
+        // A prefix of two letters, the first of them shared.
+        { "&x=ab|c", UCOL_TERTIARY, 0, "abc", "abx", 0 },
+        { "&x=ab|c", UCOL_TERTIARY, 0, "abc", "abd", 1 },
+        { "&x=ab|c", UCOL_TERTIARY, 0, "yabc", "yabd", 1 },
+        { "&x=abd|c", UCOL_TERTIARY, 0, "yabdc", "yabdd", 1 },
+        // A contraction with no primary weight, after a variable character,
+        // that begins with a letter that has one.
+        { "&~'-'=zy", UCOL_TERTIARY, 1, "-zy", "-", 0 },
+        { "&~'-'=zy", UCOL_TERTIARY, 1, "a-zy", "a-", 0 },
+        { "&~'-'=zy", UCOL_TERTIARY, 1, "a-zyb", "a-b", 0 },
+        { "&~'-'=zy", UCOL_TERTIARY, 0, "a-zy", "a-", 1 },
+        // A prefix of the mark a letter is taken apart into.
+        { "&x=ae|~", UCOL_TERTIARY, 0, "a%", "aex", 0 },
+        { "&x=ae|~", UCOL_TERTIARY, 0, "ba%", "ba%c", -1 },
+        { "&x=ae|~", UCOL_TERTIARY, 0, "b%", "bex", -1 },
+        // More elements than a letter's word can count.
+        { "&abcdefghijklmnopqrst=z", UCOL_TERTIARY, 0, "z", "abcdefghijklmnopqrst", 0 },
+        { "&abcdefghijklmnopqrst=z", UCOL_TERTIARY, 0, "zb", "abcdefghijklmnopqrsta", 1 },
+    };
+    static UChar rules[1000], a[64], b[64];
+    UErrorCode none = U_ZERO_ERROR;
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; i++) {
+        UCollator *c = ruled(rules, plain(rules, cases[i].rules), cases[i].strength, cases[i].shifted);
+        int na = plain(a, cases[i].a), nb = plain(b, cases[i].b);
+        if (c == NULL || ucol_strcoll(c, a, na, b, nb) != cases[i].order) fail("a tailoring's letters", a, na, b, nb);
+        compare(c, cases[i].rules, 0, a, na, b, nb);
+        ucol_close(c);
+    }
+    // More elements, of all letters together, than the table has room for.
+    int all = plain(rules, "&abcdefghijkl");
+    for (UChar c = 0x180; c < 0x250; c++) rules[all++] = '=', rules[all++] = c;
+    for (UChar c = 0xC0; c < 0x180; c++) if (unorm2_quickCheck(unorm2_getNFDInstance(&none), &c, 1, &none) == UNORM_YES) rules[all++] = '=', rules[all++] = c;
+    UCollator *many = ruled(rules, all, UCOL_TERTIARY, 0);
+    int whole = plain(b, "abcdefghijkl");
+    for (UChar c = 0xC0; c < 0x250; c++) {
+        if (many == NULL || (c < 0x180 && unorm2_quickCheck(unorm2_getNFDInstance(&none), &c, 1, &none) != UNORM_YES)) continue;
+        a[0] = c;
+        if (ucol_strcoll(many, a, 1, b, whole) != 0) fail("a letter of twelve elements", a, 1, b, whole);
+        agreed++;
+    }
+    ucol_close(many);
+    int made = 0;
+    while (made < 400) {
+        // Ten letters, rules of them, texts of them.
+        uint32_t few[10];
+        int n = 0;
+        for (int i = 0; i < 10; i++) do few[i] = FEW[next(i < 5 ? 25 : sizeof FEW / sizeof *FEW)]; while (few[i] < 'A' || few[i] == 0xAD || few[i] == 0xB7);
+        few[9] = 0x2009;
+        for (int resets = 1 + (int)next(4); resets > 0; resets--) {
+            rules[n++] = '&';
+            n = letters(rules, n, few, 2);
+            for (int relations = 1 + (int)next(4); relations > 0; relations--) {
+                unsigned kind = next(4);
+                if (kind == 3) rules[n++] = '=';
+                else for (unsigned k = 0; k <= kind; k++) rules[n++] = '<';
+                if (next(4) == 0) { n = letters(rules, n, few, 3); rules[n++] = '|'; }
+                n = letters(rules, n, few, 3);
+                if (next(5) == 0) { rules[n++] = '/'; n = letters(rules, n, few, 2); }
+            }
+        }
+        UCollator *c = ruled(rules, n, (int)next(4), (int)next(2));
+        if (c == NULL) continue;
+        made++;
+        for (int round = 0; round < 200; round++) {
+            int na = letters(a, 0, few, 7), at = (int)next((unsigned)na + 1), rest = (int)next(2);
+            memcpy(b, a, sizeof(UChar) * (size_t)at);
+            int nb = letters(b, at, few, 2);
+            if (rest > na - at) rest = na - at;
+            memcpy(b + nb, a + at + rest, sizeof(UChar) * (size_t)(na - at - rest));
+            compare(c, "random rules", 0, a, na, b, nb + na - at - rest);
+        }
+        ucol_close(c);
+    }
+}
+
+// A collator's table is made at its first comparison: four threads that
+// come to it at the same moment, and all of them take the one that stays;
+// a collator each has of its own takes none of its memory.
+static pthread_barrier_t gate;
+static UCollator *common;
+static int wrong;
+
+static void *first(void *unused) {
+    (void)unused;
+    UChar a[8], b[8], rules[16];
+    int n = plain(rules, "&d=c");
+    int na = plain(a, "yabcz"), nb = plain(b, "yabdz");
+    for (int round = 0; round < 500; round++) {
+        pthread_barrier_wait(&gate);
+        int bad = ucol_strcoll(common, a, na, b, nb) != 1;
+        UCollator *own = ruled(rules, n, UCOL_TERTIARY, 0);
+        for (int i = 0; i < 10; i++) bad += (ucol_strcoll(own, a, na, b, nb) != 0) + (ucol_strcoll(common, a, na, b, nb) != 1);
+        ucol_close(own);
+        if (bad) __atomic_add_fetch(&wrong, bad, __ATOMIC_RELAXED);
+        pthread_barrier_wait(&gate);
+    }
+    return NULL;
+}
+
+static void together(void) {
+    UChar rules[16];
+    int n = plain(rules, "&x=ab|c");
+    pthread_t threads[4];
+    pthread_barrier_init(&gate, NULL, 5);
+    for (int i = 0; i < 4; i++) if (pthread_create(&threads[i], NULL, first, NULL) != 0) { printf("FAIL no thread\n"); exit(1); }
+    for (int round = 0; round < 500; round++) {
+        common = ruled(rules, n, UCOL_TERTIARY, 0);
+        pthread_barrier_wait(&gate);
+        pthread_barrier_wait(&gate);
+        ucol_close(common);
+    }
+    for (int i = 0; i < 4; i++) pthread_join(threads[i], NULL);
+    if (wrong != 0) { printf("FAIL %d comparisons of four threads\n", wrong); exit(1); }
+    agreed += 500;
 }
 
 // A code point has a decomposition where the quick check says that it does
@@ -241,11 +405,22 @@ static void map(Map one, const char *name, const UChar *s, int n) {
         print("  slow:", slow, ns);
         fail(name, s, n, quick, nq);
     }
-    int room = (int)next((unsigned)nq + 1);
-    for (int i = 0; i < nq + 4; i++) quick[i] = 0xEEEE;
+    int some = (int)next((unsigned)nq + 1), most = some;
+    UChar *out = room(1, some);
+    if (some > 0 && some < nq && slow[some - 1] >= 0xD800 && slow[some - 1] < 0xDC00) most--;
     status = U_ZERO_ERROR;
-    if (one(quick, room, s, n, 0, &status) != nq || (room < nq) != (status == U_BUFFER_OVERFLOW_ERROR)) fail("a short room", s, n, slow, ns);
-    for (int i = room; i < nq + 4; i++) if (quick[i] != 0xEEEE) fail("written behind the room", s, n, slow, ns);
+    if (one(out, some, atEnd(0, s, n), n, 0, &status) != nq || (some < nq) != (status == U_BUFFER_OVERFLOW_ERROR) || memcmp(out, slow, sizeof(UChar) * (size_t)most) != 0) fail("a short room", s, n, slow, ns);
+    agreed++;
+}
+
+// The result over the text it is made of, begun before it or in it: as if
+// it were made elsewhere.
+static void inPlace(Map one, const char *name, const UChar *s, int n) {
+    static UChar apart[3000], over[3100];
+    UErrorCode status = U_ZERO_ERROR;
+    int length = one(apart, 3000, s, n, 0, &status), from = (int)next(8), to = next(3) == 0 ? from : (int)next(8);
+    memcpy(over + from, s, sizeof(UChar) * (size_t)n);
+    if (one(over + to, 3000, over + from, n, 0, &status) != length || U_FAILURE(status) || memcmp(apart, over + to, sizeof(UChar) * (size_t)length) != 0) fail(name, s, n, over + to, length);
     agreed++;
 }
 
@@ -259,6 +434,7 @@ static void casing(Map one, const char *name) {
         int n = text(s, 100, 1 + (int)next(2));
         for (int i = 0; i < n; i++) if (special(s[i])) s[i] = 'x';
         map(one, name, s, n);
+        inPlace(one, name, s, n);
     }
 }
 
@@ -288,6 +464,7 @@ static void search(void) {
         { "en", UCOL_TERTIARY, { 0xE9 }, { 'e', 'x', 'e', 0x301 }, 2 },
         { "en", UCOL_PRIMARY, { 'e' }, { 'x', 0xE9, 'e' }, 1 },
         { "en", UCOL_TERTIARY, { 0xE9 }, { 'e', 'x', 'e' }, -1 },
+        { "und-u-co-ducet", UCOL_TERTIARY, { 0x4E00 }, { 'a', 0x4E01, 0x4E00 }, 2 },
         { "ko", UCOL_TERTIARY, { 0xD55C }, { 0xAC00, 0xD558, 0x1112, 0x1161, 0x11AB }, 2 },
     };
     for (unsigned i = 0; i < sizeof joined / sizeof *joined; i++) {
@@ -344,6 +521,10 @@ int main(void) {
     numbers("en");
     numbers("ar");
     printf("numbers in the digits of five scripts: %ld\n", agreed);
+    agreed = 0;
+    tailored();
+    together();
+    printf("tailorings of random rules: %ld\n", agreed);
     agreed = 0;
     UErrorCode status = U_ZERO_ERROR;
     decompositions(unorm2_getNFDInstance(&status), "unorm2_getDecomposition, NFD");

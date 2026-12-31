@@ -110,10 +110,13 @@ from C programs compiled by mlx-cc:
   settings of the attributes by `ucol_strcoll`, which leaves out the
   beginning they share and walks letters without buffers, and by their
   sort keys, made of the whole texts; numbers in the digits of five
-  scripts against their values; every code point's decomposition against
-  the quick check; normalizing by pieces against the
+  scripts against their values; 80,000 pairs in 400 tailorings of random
+  rules (contractions, prefixes, expansions), and four threads that make
+  one's table at the same moment; every code point's
+  decomposition against the quick check; normalizing by pieces against the
   whole text at once; case mapping as it is read, every code point, against
-  the way with a language's rules; a search through 100,000 characters
+  the way with a language's rules, and into the text itself; a search
+  through 100,000 characters
 - the time zones (std.timezone.database): every zone's offsets from 1850
   to 2100, on both sides of every transition, against the files zic made
   of the same database (where the system has them;

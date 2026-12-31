@@ -43,10 +43,12 @@
 #       tests/search.c         usearch.h: string search by collation as
 #                              WebKit's find uses it, every attribute,
 #                              random texts, as ICU 74 finds them
-#       tests/shortways.c      collation without buffers against sort keys,
+#       tests/shortways.c      collation without buffers against sort keys
+#                              (locales' tailorings and random rules'),
 #                              normalizing by pieces against the whole at
 #                              once, case mapping as it is read against
-#                              the long way, searching a long text
+#                              the long way and over its own text,
+#                              searching a long text
 #       tests/calendars.c      the calendars other than the Gregorian:
 #                              their fields over three thousand years,
 #                              add, roll, limits, as ICU 74 has them
