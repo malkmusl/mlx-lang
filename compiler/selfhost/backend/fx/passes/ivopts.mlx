@@ -80,6 +80,23 @@ fn isConst(f: *ir.Func, value: u32) -> bool {
 
 fn signedConst(f: *ir.Func, value: u32) -> i64 { return @bitCast(i64, ir.constBits(f, value)) }
 
+// The value as a number where it is one: a constant, or a constant
+// cut to 32 bits (C's int constants come so before they are folded).
+fn known(f: *ir.Func, value: u32, out: *i64) -> bool {
+    const n = &f.*.nodes[value]
+    if n.*.op == ops.CONST {
+        if n.*.ty != ops.T_I64 { return false }
+        out.* = signedConst(f, value)
+        return true
+    }
+    if n.*.op != ops.SEXT32 && n.*.op != ops.ZEXT32 { return false }
+    const inner = ir.resolve(f, n.*.a)
+    if !isConst(f, inner) { return false }
+    const low = ir.constBits(f, inner) & 0xFFFFFFFF
+    out.* = if n.*.op == ops.SEXT32 && low >= 0x80000000 { @bitCast(i64, low | 0xFFFFFFFF00000000) } else { @bitCast(i64, low) }
+    return true
+}
+
 // Whether the value is made outside loop l (a constant counts wherever
 // it stands: it is made anew where it is needed).
 fn outside(f: *ir.Func, forest: *cfg.Loops, l: u32, value: u32) -> bool {
@@ -92,6 +109,10 @@ fn outside(f: *ir.Func, forest: *cfg.Loops, l: u32, value: u32) -> bool {
 fn signed32(f: *ir.Func, value: u32) -> bool {
     const n = &f.*.nodes[value]
     if n.*.op == ops.CONST { return n.*.ty == ops.T_I64 && signedConst(f, value) >= I32_MIN && signedConst(f, value) <= I32_MAX }
+    if n.*.op == ops.ZEXT32 {
+        var number: i64 = 0
+        return known(f, value, &number) && number <= I32_MAX
+    }
     if n.*.op == ops.SEXT32 || n.*.op == ops.SEXT16 || n.*.op == ops.SEXT8 || n.*.op == ops.ZEXT16 || n.*.op == ops.ZEXT8 { return true }
     if n.*.op == ops.LOAD && n.*.ty == ops.T_I64 {
         const m = &f.*.mems[n.*.aux]
@@ -168,15 +189,17 @@ fn dropExtension(f: *ir.Func, forest: *cfg.Loops, l: u32, shape: *Shape, phi: u3
         if stepNode != phi { return 0 }
         stepNode = ir.resolve(f, f.*.nodes[sum].a)
     }
-    if !isConst(f, stepNode) { return 0 }
-    const step = signedConst(f, stepNode)
+    var step: i64 = 0
+    if !known(f, stepNode, &step) { return 0 }
     if step != 1 && step != -1 { return 0 }
     const start = ir.resolve(f, ir.phiArg(f, phi, shape.*.entry))
-    if !isConst(f, start) { return 0 }
-    const first = signedConst(f, start)
+    var first: i64 = 0
+    if !known(f, start, &first) { return 0 }
     var bound: u32 = NONE32
     const predicate = testOn(f, shape, next, &bound)
     if predicate == 0xFF { return 0 }
+    var limit: i64 = 0
+    const fixed = known(f, bound, &limit)
     var ok = false
     if op == ops.SEXT32 {
         if step == 1 {
@@ -184,11 +207,11 @@ fn dropExtension(f: *ir.Func, forest: *cfg.Loops, l: u32, shape: *Shape, phi: u3
             // INT32_MAX in every turn.
             if first >= I32_MIN && first < I32_MAX {
                 if predicate == ops.P_LT && signed32(f, bound) { ok = true }
-                if predicate == ops.P_LE && isConst(f, bound) && signedConst(f, bound) >= I32_MIN && signedConst(f, bound) < I32_MAX { ok = true }
+                if predicate == ops.P_LE && fixed && limit >= I32_MIN && limit < I32_MAX { ok = true }
             }
         } else if first > I32_MIN && first <= I32_MAX {
             if predicate == ops.P_GT && signed32(f, bound) { ok = true }
-            if predicate == ops.P_GE && isConst(f, bound) && signedConst(f, bound) > I32_MIN && signedConst(f, bound) <= I32_MAX { ok = true }
+            if predicate == ops.P_GE && fixed && limit > I32_MIN && limit <= I32_MAX { ok = true }
         }
     } else if step == 1 {
         // (Unsigned and upward only: values 0 .. 2^32 - 1 compare alike
@@ -319,7 +342,8 @@ fn reduce(f: *ir.Func, forest: *cfg.Loops, u: *uses.Uses, l: u32, shape: *Shape,
             const init = product(f, front, start, c)
             var increment = c
             if isConst(f, c) { increment = ir.constant(f, front, f.*.blocks[front].last, ops.T_I64, ir.constBits(f, c)) }
-            if !(isConst(f, step) && signedConst(f, step) == 1) { increment = product(f, front, step, c) }
+            var stepValue: i64 = 0
+            if !(known(f, step, &stepValue) && stepValue == 1) { increment = product(f, front, step, c) }
             const scaled = ir.addPhi(f, shape.*.header, ops.T_I64)
             const after = f.*.nodes[next].next
             const stepped = ir.add(f, f.*.nodes[next].block, after, ops.ADD, ops.T_I64, scaled, increment, NONE32)
@@ -336,8 +360,9 @@ fn reduce(f: *ir.Func, forest: *cfg.Loops, u: *uses.Uses, l: u32, shape: *Shape,
             }
         }
         // Step 3: the test on the scaled counter.
-        if kinds == 1 && others == 0 && phi < provenCount && proven[phi] != 0 && isConst(f, firstC) && isConst(f, step) && signedConst(f, step) == 1 {
-            const c = signedConst(f, firstC)
+        var c: i64 = 0
+        var one: i64 = 0
+        if kinds == 1 && others == 0 && phi < provenCount && proven[phi] != 0 && known(f, firstC, &c) && known(f, step, &one) && one == 1 {
             // The step's readers: the phi and the test alone.
             var plain = next < u.*.nodeCount
             var compares: u32 = 0
