@@ -1076,11 +1076,11 @@ rm -f "$work/session-lock-typed.marker" "$work/session-lock-after.marker"
 cat > "$work/session-lock.script" <<SCRIPT
 wait 2500
 shot $work/session-lock-before.ppm
-wait 2600
+wait 1600
 shot $work/session-lock-locked.ppm
 type touch $work/session-lock-typed.marker
 enter
-wait 2500
+wait 3500
 shot $work/session-lock-dead.ppm
 pointer 300 300
 press 272
