@@ -10,6 +10,7 @@
 // builtins that are plain C (`__builtin_memcpy`, `__builtin_expect`,
 // `__builtin_isnan`, ...) are macros (main.mlx PREDEFINED).
 const base = @import("./base.mlx")
+const passedOver = @import("./passedover.mlx")
 const names = @import("./names.mlx")
 const tokens = @import("./tokens.mlx")
 const cursor = @import("./cursor.mlx")
@@ -138,6 +139,113 @@ pub fn inConstant(token: usize) -> usize {
     return n
 }
 
+// The floating builtins that name their operand more than once, and the
+// type each takes (0: its operand's): evaluated once, by what they are
+// here rather than by a macro (`__builtin_isnan(next())`).
+const FABS: i64 = 1
+const ISNAN: i64 = 2
+const ISINF: i64 = 3
+const ISINF_SIGN: i64 = 4
+const ISFINITE: i64 = 5
+
+fn floatOperation(name: u32) -> (i64, usize) {
+    const text = base.nameOf(name)
+    if text.length < 14 || !base.same(text[0..10], "__builtin_") { return -> (0, 0) }
+    var rest = text[10..text.length]
+    if base.same(rest, "isinf_sign") { return -> (ISINF_SIGN, 0) }
+    if base.same(rest, "isinf") { return -> (ISINF, 0) }
+    var ty: usize = 0
+    const last = rest[rest.length - 1]
+    if last == 'f' || last == 'l' {
+        ty = if last == 'f' { types.floatOf() } else { types.ldoubleOf() }
+        rest = rest[0..rest.length - 1]
+    }
+    if base.same(rest, "fabs") { return -> (FABS, if ty == 0 { types.doubleOf() } else { ty }) }
+    if base.same(rest, "isnan") { return -> (ISNAN, ty) }
+    if base.same(rest, "isinf") { return -> (ISINF, ty) }
+    if base.same(rest, "isfinite") || base.same(rest, "finite") { return -> (ISFINITE, ty) }
+    return -> (0, 0)
+}
+
+pub fn isFloatBuiltin(name: u32) -> bool { return floatOperation(name).0 != 0 }
+
+fn typedBinary(kind: u8, lhs: usize, rhs: usize, token: usize) -> usize {
+    const n = ast.binary(kind, lhs, rhs, token)
+    typing.addType(n)
+    return n
+}
+
+fn bitCast(value: usize, ty: usize, token: usize) -> usize {
+    const n = ast.unary(ast.BITCAST, value, token)
+    ast.node(n).*.ty = ty
+    return n
+}
+
+// The magnitude of the float or double `value`: its bits without the sign.
+fn magnitude(value: usize, ty: usize, token: usize) -> usize {
+    const bits = if types.size(ty) == 8 { types.ulongOf() } else { types.uintOf() }
+    const mask = ast.number(if types.size(ty) == 8 { 9223372036854775807 } else { 2147483647 }, token)
+    ast.node(mask).*.ty = bits
+    return bitCast(typedBinary(ast.BITAND, bitCast(value, bits, token), mask, token), ty, token)
+}
+
+pub fn floatBuiltin(token: usize) -> usize {
+    const op = floatOperation(tokens.name(token))
+    cursor.advance()
+    cursor.expect(names.P_LPAREN)
+    const operand = expr.assign()
+    cursor.expect(names.P_RPAREN)
+    typing.addType(operand)
+    const given = types.unqualified(types.referenced(ast.typeOf(operand)))
+    const long = types.kind(given) == types.LDOUBLE
+    const ty = if op.1 != 0 { op.1 } else if types.isFloat(given) || long { given } else { types.doubleOf() }
+    var value = typing.cast(operand, ty)
+    var setup: usize = 0
+    if !expr.withoutEffect(operand) || types.isVolatile(ast.typeOf(operand)) {
+        const holder = typing.temporaryOf(ty, token)
+        setup = stored(typedVariable(holder, token), value, token)
+        value = typedVariable(holder, token)
+    }
+    const wide = types.kind(ty) == types.LDOUBLE
+    // (1e308 * 10: infinity.)
+    const infinite = ast.number(9218868437227405312, token)
+    ast.node(infinite).*.ty = types.doubleOf()
+    const infinity = typing.cast(infinite, ty)
+    var n: usize = 0
+    if op.0 == ISNAN {
+        n = typedBinary(ast.NE, value, value, token)
+    } else if op.0 == ISINF_SIGN {
+        n = typedBinary(ast.SUB, typing.cast(typedBinary(ast.EQ, value, infinity, token), types.intOf()), typing.cast(typedBinary(ast.EQ, value, negated(infinity, token), token), types.intOf()), token)
+    } else if wide {
+        const zero = typing.cast(ast.number(0, token), ty)
+        const one = typing.cast(ast.number(1, token), ty)
+        const less = typedBinary(ast.LT, value, zero, token)
+        const minusZero = typedBinary(ast.LOGAND, typedBinary(ast.EQ, value, zero, token), typedBinary(ast.LT, typedBinary(ast.DIV, one, value, token), zero, token), token)
+        n = ast.make(ast.COND, token)
+        ast.node(n).*.cond = typedBinary(ast.LOGOR, less, minusZero, token)
+        ast.node(n).*.then = negated(value, token)
+        ast.node(n).*.els = value
+        ast.node(n).*.ty = ty
+        if op.0 == ISINF { n = typedBinary(ast.EQ, n, infinity, token) }
+        if op.0 == ISFINITE { n = typedBinary(ast.LT, n, infinity, token) }
+    } else {
+        n = magnitude(value, ty, token)
+        if op.0 == ISINF { n = typedBinary(ast.EQ, n, infinity, token) }
+        if op.0 == ISFINITE { n = typedBinary(ast.LT, n, infinity, token) }
+    }
+    if op.0 != FABS { n = typing.cast(n, types.intOf()) }
+    if setup == 0 { return n }
+    const whole = joined(setup, n, token)
+    ast.node(whole).*.ty = ast.typeOf(n)
+    return whole
+}
+
+fn negated(value: usize, token: usize) -> usize {
+    const n = ast.unary(ast.NEG, value, token)
+    typing.addType(n)
+    return n
+}
+
 // `__builtin_clz(x)` at the name: the node.
 pub fn bitBuiltin(token: usize) -> usize {
     const op = bitOperation(tokens.name(token))
@@ -232,6 +340,7 @@ pub fn asmExpression(token: usize) -> usize {
             if assembler.assemble(unescaped(template)) { return assembledNode(n, savedRegisters(clobbers), 0, 0) }
             // Another architecture's instruction (`dmb ishst` behind `if
             // (PAS_ARM)`): a trap, should it be reached.
+            passedOver.note("asm that is a trap", base.intern(text), token)
             ast.node(n).*.value = ASM_UD2
             return n
         }
@@ -607,6 +716,29 @@ fn clobberedRegister(name: []const u8) -> i64 {
     return r
 }
 
+// The register `register long n asm("r10")` asks for, its number plus
+// one.
+pub fn registerNamed(name: u32, token: usize) -> u8 {
+    const r = clobberedRegister(base.nameOf(name))
+    if r < 0 { tokens.errorAt(token, base.join("no register of this name: ", base.nameOf(name))) }
+    return @intCast(u8, r + 1)
+}
+
+// The slot of the register the variable `e` was declared to be in, for an
+// operand that may be in any (-1: none asked for).
+fn slotAskedFor(e: usize, constraint: []const u8, token: usize) -> i64 {
+    if ast.kindOf(e) != ast.VAR || (!isGeneric(constraint) && !has(constraint, 'r')) { return -1 }
+    const asked = ast.obj(ast.node(e).*.variable).*.asmRegister
+    if asked == 0 { return -1 }
+    var slot: usize = 0
+    while slot < ASM_SLOTS {
+        if slotRegister(slot) + 1 == @intCast(usize, asked) { return @intCast(i64, slot) }
+        slot += 1
+    }
+    tokens.errorAt(token, base.join("inline assembly with a variable in this register is not supported: ", word(REGISTERS64, @intCast(usize, asked) - 1)))
+    return -1
+}
+
 // The callee-saved registers (a bit per number) an asm's clobbers name:
 // kept around its text (gen.asmCode).
 fn savedRegisters(clobbers: []const u8) -> u64 {
@@ -692,6 +824,7 @@ fn withOperands(n: usize, text: []const u8, count: usize, constraintOf: usize, n
                 if ch >= '0' && ch <= '9' { tie = @intCast(i64, ch - '0') }
                 i += 1
             }
+            if fixedSlot < 0 && tie < 0 { fixedSlot = slotAskedFor(e, constraint, token) }
             const generic = isGeneric(constraint)
             const memory = !generic && (has(constraint, 'm') || has(constraint, 'o') || has(constraint, 'V'))
             const constant = !generic && !memory && fixedSlot < 0 && tie < 0 && (has(constraint, 'i') || has(constraint, 'n') || has(constraint, 'e') || has(constraint, 'Z') || has(constraint, 'I') || has(constraint, 'J') || has(constraint, 'K') || has(constraint, 'M') || has(constraint, 'N'))

@@ -495,6 +495,7 @@ in `/usr/local/lib/mlx-cc/include`.
 | Object and program | `parts.mlx` (the functions, variables and literals an object is made of, "Objects in parts", below), `program.mlx` (linking by name, the relocatable object; the program through mlx-ld), `compiler/ld/main.mlx` (mlx-ld: `compiler/selfhost/object/link.mlx` as a program, the link map), `ar.mlx` (mlx-ar) |
 | The C variant | `standard.mlx` (`-std=`: the macros, the keywords) |
 | Prefix snapshots | `snapshot.mlx` (below) |
+| What the source says without effect | `passedover.mlx` ("Passed over", below) |
 | Driver | `main.mlx` |
 
 Function bodies go through mlx4's LIR ("The LIR back end", below); what
@@ -830,9 +831,37 @@ constexpr code), `asm` statements (one without an instruction is what it
 says to the optimizer, below; any other text assembled by `asm.mlx`), and the
 builtins that are
 plain C as predefined macros (`__builtin_memcpy`, `__builtin_expect`,
-`__builtin_isnan`, `__builtin_inf`, `__builtin_constant_p` as 0, ...;
-`tests/builtins.c` against gcc; `__builtin_frame_address(n)` and
+`__builtin_inf`, `__builtin_constant_p` as 0, ...;
+`tests/builtins.c` against gcc; `__builtin_fabs`, `isnan`, `isinf`,
+`isfinite` and `isinf_sign` name their operand more than once and are
+made in `builtins.mlx` instead, which evaluates it once, a float's or a
+double's by a mask: `tests/floatbuiltins.c`; `__builtin_frame_address(n)` and
 `__builtin_return_address(n)` walk the rbp chain every function keeps).
+A function declared `__attribute__((constructor(P)))` runs from the
+unit's initializer before its C++ objects are made, by priority, those
+without one last; one declared `destructor(P)` is registered there with
+`__cxa_atexit`, so it runs after what is registered later, the lowest
+priority last (the order holds within a unit; between units it is the
+link's). `int f(void) asm("g");` names the symbol `g` for that and every
+later declaration of `f`; a local `register long n asm("r10")` is in
+r10 where it is an operand of an asm statement (rax, rbx, rcx, rdx, rsi,
+rdi, r8 to r10; another register is an error there). `#pragma
+push_macro("N")` and `pop_macro("N")` put a macro aside and back
+(`tests/declared.c`, as gcc runs it).
+
+**Passed over.** What a file says and mlx-cc does not do is counted
+(`passedover.mlx`): with `MLX_CC_STATS=1` a unit's end has a line
+`ignored: N attribute section, first at FILE:LINE` for every attribute
+that is no mere hint (the list `HINTS` says which are), every pragma but
+`once`, `pack`, `push_macro`, `pop_macro`, `GCC` and `clang`, and every
+asm statement of another machine's instructions, which is a trap. Known
+to have no effect: `section`, `alias`, `ifunc`, `naked`, `target`,
+`optnone`, `mode`, `init_priority`, `tls_model`, `no_sanitize`
+(there is no sanitizer), `[[no_unique_address]]`, `[[gnu::constructor]]`,
+`#pragma weak`; an undefined `weak` symbol has to be defined when the
+program starts; `__builtin_unreachable()` says nothing to the optimizer
+and traps, `__builtin_assume(x)` neither evaluates nor assumes.
+
 `<mmintrin.h>`, `<xmmintrin.h>` and `<emmintrin.h>` give all of
 x86-64's baseline intrinsics, MMX's, SSE's and SSE2's, over an `__m64`
 that is a union of lanes and `__m128`, `__m128d` and `__m128i` that are

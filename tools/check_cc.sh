@@ -62,6 +62,10 @@
 #     without them loads once; "+r" gives back what the optimizer does not
 #     know; a value given to it is kept until there; a function reads and
 #     saves the callee-saved registers its asm names;
+#   - tests/floatbuiltins.c: __builtin_fabs, isnan, isinf, isfinite
+#     evaluate their operand once, without a branch;
+#   - tests/declared.c: constructor and destructor functions, asm labels,
+#     register variables of asm statements, #pragma push_macro;
 #   - separate compilation: every program again from objects (-c, one
 #     per .c file; the second file through an archive mlx-ar made, found
 #     by -L and -l) linked by mlx-cc, printing the same on mlxlibc (the
@@ -267,10 +271,11 @@ echo "ok   savepoints: 6 labels of 5 functions save callee-saved registers, 4 fu
 # what it keeps; beside each the neighbour the optimizer still works on.
 "$cc" -c -o "$work/barriers.o" "$tests/barriers.c" 2> "$work/barriers.cc" || fail "barriers.c does not compile: $(head -3 "$work/barriers.cc")"
 objdump -d --no-show-raw-insn "$work/barriers.o" > "$work/barriers.dump"
-body() { awk -v f="<$1>:" '/^[0-9a-f]+ </ { on = ($2 == f); next } on && NF > 1 && $2 != "int3"' "$work/barriers.dump"; }
+dumped=barriers
+body() { awk -v f="<$1>:" '/^[0-9a-f]+ </ { on = ($2 == f); next } on && NF > 1 && $2 != "int3"' "$work/$dumped.dump"; }
 count() { body "$1" | awk -v wanted="$2" '$0 ~ wanted { n++ } END { print n + 0 }'; }
 # holds_count FUNCTION PATTERN NUMBER WHAT
-holds_count() { [[ $(count "$1" "$2") == "$3" ]] || fail "barriers: $1 has $(count "$1" "$2") $4, not $3: $(body "$1" | to_end head -20)"; }
+holds_count() { [[ $(count "$1" "$2") == "$3" ]] || fail "$dumped: $1 has $(count "$1" "$2") $4, not $3: $(body "$1" | to_end head -20)"; }
 [[ -n $(body load_plain) ]] || fail "barriers: no code of load_plain found"
 value='movslq +[(]%r'
 for name in load_fenced load_basic load_signal load_acquire load_thread load_inlined; do
@@ -302,6 +307,30 @@ holds_count alive_dropped '%r15,-' 0 "registers for a cell nothing uses after th
 holds_count see '(push|pop) +%r(bx|1)' 0 "registers saved around an asm that only reads one"
 holds_count writes 'push +%r(bx|1)' 3 "registers saved (the three its asm names)"
 echo "ok   barriers: asm statements without an instruction and signal fences stop 8 functions' loads and stores from being joined, their neighbours load once; what an asm gives back is unknown, what it is given is kept"
+
+# The floating builtins without a branch, a constant's folded.
+"$cc" -c -o "$work/floatbuiltins.o" "$tests/floatbuiltins.c" 2> "$work/floatbuiltins.cc" || fail "floatbuiltins.c does not compile: $(head -3 "$work/floatbuiltins.cc")"
+objdump -d --no-show-raw-insn "$work/floatbuiltins.o" > "$work/floatbuiltins.dump"
+dumped=floatbuiltins
+for name in magnitude_of is_infinite magnitude_known; do holds_count "$name" '[ \t]j[a-z]+ |mulsd|divsd|call' 0 "branches, multiplications, divisions and calls"; done
+holds_count magnitude_of 'and +%r' 1 "masks"
+holds_count magnitude_known 'and +%r' 0 "masks"
+echo "ok   floatbuiltins: a magnitude and a test for infinity are a mask, without a branch; of a constant, folded"
+
+# What the source says and mlx-cc passes over is said under
+# MLX_CC_STATS=1, and only then.
+cat > "$work/passed.c" <<'SOURCE'
+__attribute__((section(".x"), unused)) int v;
+int g(int a) { asm volatile("dmb ishst"); return a; }
+#pragma weak g
+#pragma GCC diagnostic push
+int __attribute__((constructor, cold)) h(void) { return 0; }
+SOURCE
+MLX_CC_STATS=1 "$cc" -c -o "$work/passed.o" "$work/passed.c" 2>&1 | sed -n 's/^\(ignored: .*\), first at .*:\([0-9]*\)$/\1 \2/p' | sort > "$work/passed.said"
+printf '%s\n' "ignored: 1 asm that is a trap dmb ishst 2" "ignored: 1 attribute section 1" "ignored: 1 pragma weak 3" > "$work/passed.wanted"
+cmp -s "$work/passed.wanted" "$work/passed.said" || fail "MLX_CC_STATS=1 says otherwise what is passed over (expected < > got): $(diff "$work/passed.wanted" "$work/passed.said")"
+[[ -z $("$cc" -c -o "$work/passed.o" "$work/passed.c" 2>&1) ]] || fail "what is passed over is said without MLX_CC_STATS=1"
+echo "ok   MLX_CC_STATS=1 names the attributes, pragmas and asm statements passed over, and not those that are hints or have their effect"
 
 # The variants: what each predefines, as gcc does.
 variants=0
