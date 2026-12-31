@@ -254,6 +254,11 @@ const State = struct {
     host: *host.Host
     // Commands the link had no room for, in their order.
     outbox: Outbox
+    // A frame of the page's asked for in a draw that did not come in time
+    // (arrived): the buffer is the frames thread's until it is answered, and
+    // nothing is drawn. Whether the last draw ended so.
+    out: bool
+    wasOut: bool
     // The next tab's id and load's number of the window's, the last
     // frame's serial.
     nextTab: i32
@@ -1841,24 +1846,67 @@ fn damagePage(state: *State, canvas: *app.Canvas, left: i32, top: i32, moving: b
     if !chrome && landed.*.count == 0 { host.unchanged(state.*.host) }
 }
 
-fn answer(state: *State, serial: u64, into: *link_module.Landed, got: *bool) -> !void {
+// How long a draw waits for the page's frame, in milliseconds: a copy takes a
+// few, on a machine with other work some tens. A graphics card that hangs
+// holds one for seconds: the window goes on turning then (it is moved, it is
+// closed), and draws when the frame is there. The draw after such a one waits
+// longer, so that a slow card shows its frames all the same.
+const LANDS_WITHIN: u64 = 100
+const LANDS_LATE: u64 = 1000
+
+// The frames thread's answer to the last frame asked for, waited for WITHIN
+// milliseconds: false when it has not come. (It raises the window's wake,
+// voyager_frame_done; what else raised it meanwhile is looked at after.)
+fn arrived(state: *State, into: *link_module.Landed, within: u64) -> bool {
+    const link = linkOf(state)
+    const descriptor = link.*.facts.get().*.windowWake
+    const until = now() + within
+    var heard = false
+    var there = false
     while true {
-        const landed = try linkOf(state).*.landed.get().receive()
-        if landed.serial == serial {
-            into.* = landed
-            got.* = true
-            return
+        const got = link.*.landed.get().tryReceive()
+        if got != null {
+            if got.?.serial != state.*.serial { continue }
+            into.* = got.?
+            there = true
+            break
+        }
+        const time = now()
+        if time >= until { break }
+        if descriptor >= 0 {
+            if wake.wait(descriptor, @intCast(isize, until - time)) {
+                wake.clear(descriptor)
+                heard = true
+            }
+        } else {
+            _ = std.time.sleepNanoseconds(1000000)
         }
     }
+    if heard { link.*.wakeWindow() }
+    return there
+}
+
+// The frame that came too late for its draw is there: the window draws again,
+// all of it (what that buffer holds was never shown).
+fn takeLate(state: *State) -> void {
+    if !state.*.out { return }
+    var landed: link_module.Landed = undefined
+    if !arrived(state, &landed, 0) { return }
+    state.*.out = false
+    state.*.wasOut = true
+    if state.*.trace { say("voyager: the late frame is there", "") }
+    host.later(state.*.host, false)
+    redraw(state)
 }
 
 // The shown tab's newest frame in the canvas's page part, which begins at
 // `left`, `top`: asked of the engine's frames thread, which copies it
 // there (or has the card copy it) and answers what it changed; INTACT
 // when the part still holds the frame it was last given. The window waits
-// for the answer here, and for nothing of the page: that thread takes the
-// frame from the compositor, never from the main thread. False when the
-// engine's threads are gone (the end): the part is as it was.
+// for the answer here, for a time (arrived), and for nothing of the page:
+// that thread takes the frame from the compositor, never from the main
+// thread. False when the engine's threads are gone (the end): the part is as
+// it was; and when the answer is late (`out`): the buffer is that thread's.
 fn takeFrame(state: *State, canvas: *app.Canvas, left: i32, top: i32, intact: bool, into: *link_module.Landed) -> bool {
     const link = linkOf(state)
     const shown = shownTab(state)
@@ -1877,9 +1925,12 @@ fn takeFrame(state: *State, canvas: *app.Canvas, left: i32, top: i32, intact: bo
         .dark = if state.*.dark > 0 { 1 } else { 0 },
     }
     if !link.*.wants.get().trySend(want) { return false }
-    var got = false
-    @discardError(answer(state, state.*.serial, into, &got))
-    return got
+    if arrived(state, into, if state.*.wasOut { LANDS_LATE } else { LANDS_WITHIN }) {
+        state.*.wasOut = false
+        return true
+    }
+    state.*.out = true
+    return false
 }
 
 fn draw(context: *anyopaque, canvas: *app.Canvas) -> void {
@@ -1922,6 +1973,15 @@ fn draw(context: *anyopaque, canvas: *app.Canvas) -> void {
             // the page: the host need not copy the frame before into it.)
             host.keepsPart(state.*.host, left, top, @intCast(i32, canvas.*.width) - left, @intCast(i32, canvas.*.height) - top)
             if landed.count > 0 { state.*.pageMovedAt = now() }
+        } else if state.*.out {
+            // (No buffer is drawn, given to the compositor or let go until
+            // it is there: std.ui.host's later. The next draw makes all of
+            // the window anew.)
+            if state.*.trace { say("voyager: the page's frame is late", "") }
+            state.*.chromeDirty = true
+            state.*.overlaid = true
+            host.later(state.*.host, true)
+            return
         }
         damagePage(state, canvas, left, top, moving, chrome, &landed)
     }
@@ -2237,6 +2297,7 @@ fn onEvent(context: *anyopaque, kind: u32, a: u32, b: i32) -> void {
         // of the shown tab's to show.
         const facts = linkOf(state).*.facts.get()
         if facts.*.windowWake >= 0 { wake.clear(facts.*.windowWake) }
+        takeLate(state)
         takeNews(state)
         followShown(state)
         if facts.*.fresh.load() != 0 { host.redraw(state.*.host) }
@@ -2244,6 +2305,7 @@ fn onEvent(context: *anyopaque, kind: u32, a: u32, b: i32) -> void {
         return
     } else if kind == app.EVENT_TICK {
         flush(state)
+        takeLate(state)
         takeNews(state)
         followAnswering(state)
         const owed = state.*.chromeOwed && now() - state.*.pageMovedAt >= WITH_PAGE
@@ -2273,7 +2335,7 @@ fn onEvent(context: *anyopaque, kind: u32, a: u32, b: i32) -> void {
 // page's, the address field's caret, the loading dots, the moon's tip.
 fn owesTurn(state: *State) -> bool {
     const facts = linkOf(state).*.facts.get()
-    if facts.*.windowWake < 0 || state.*.chromeOwed || state.*.silent || state.*.outbox.count() > 0 { return true }
+    if facts.*.windowWake < 0 || state.*.out || state.*.chromeOwed || state.*.silent || state.*.outbox.count() > 0 { return true }
     if facts.*.applied.load() < state.*.sent || state.*.moonSince != 0 || state.*.tipShown || addressFocused(state) { return true }
     var index: usize = 0
     while index < tabCount(state) {
@@ -2408,6 +2470,8 @@ fn show(link: *const Link, count: usize, arguments: usize, code: *u32) -> !void 
     state.*.nextTab = WINDOW_TABS
     state.*.nextLoad = 0
     state.*.serial = 0
+    state.*.out = false
+    state.*.wasOut = false
     state.*.heard = Bytes.init(allocator)
     state.*.downloads = Downloads.init(allocator)
     state.*.downloadTexts = Bytes.init(allocator)

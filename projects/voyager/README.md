@@ -125,6 +125,11 @@ ended, with no other of the pages' run after it, and after four seconds
 (a page held by something else than a script) the process ends without
 the page.
 
+What the window does wait for is the picture: a draw needs the page's
+frame, a copy of a few milliseconds. When it has not come after a tenth
+of a second (a graphics card that hangs), the window goes on without:
+it can be closed, its toolbar is drawn again when the frame is there.
+
 Ctrl+C asks the page for its selection and does not wait for it: a
 Ctrl+V right after it, in the page or in the address field, pastes what
 that copy took, whenever the page says it (in the address field the

@@ -3474,7 +3474,9 @@ bool MlxLayerTreeHost::takeFrameFromAnyThread(uint32_t* pixels, int width, int h
     RefPtr<Fetch> fetch;
     {
         Locker take { m_takeLock };
-        if (m_presentsDirectly && intact && fetchFrameLocked(pixels, width, height, stride, false))
+        // (One on its way is waited for whatever is drawn: it is the card's
+        // that writes there until then.)
+        if (fetchingLocked() || (m_presentsDirectly && intact && fetchFrameLocked(pixels, width, height, stride, false)))
             fetch = m_fetch;
     }
     if (fetch) {

@@ -853,7 +853,14 @@ meet in the process:
   `Door`: the main thread shuts it, and waits for whoever is inside,
   before it lets a compositor go). With `--no-compositing` there is no
   compositor: the view is painted on the main thread, which this thread
-  waits for, and the window with it;
+  waits for. The window's draw waits for the answer 100 ms; one that comes
+  later (a graphics card that hangs, a page that computes with
+  `--no-compositing`) finds the window's loop turning: it is closed as
+  ever, but draws nothing and keeps the buffer until the answer is there
+  (voyager.mlx's `arrived` and `takeLate`, std.ui.host's `later`), then
+  draws all of it. Nor does this thread answer before the card has done
+  with the buffer, or write there itself. When the program ends it has 4
+  s; after them the process ends without it, status 70 (`engineDetach`);
 - the engine's **input thread** (WTF's, "Voyager input"): the window's
   wheel steps, which must not wait behind the commands
   (`voyager_input_next`). It gives each to the page's scrolling thread
@@ -953,8 +960,11 @@ its right, or none:
 The waits, each with an end, none with a lock held: the scrolling thread
 for the main one (50 ms where WebKit has it wait for a gesture's step, half
 a frame for an update that has begun), anyone for the scrolling thread (50
-ms), the frames thread for the card's copy (a second), the main thread for
-whoever is inside a door it shuts (a taking or a step: those above). The
+ms), the frames thread for the card's copy (a second at a time, the door
+left between two, until the card has done or given up: 10 s,
+port/angle/vulkan_present.cpp), the main thread for
+whoever is inside a door it shuts (a taking or a step: those above), and at
+the program's end for the frames thread (4 s). The
 main thread waits for the scrolling thread's present step without an end of
 its own where the tree's nodes go (`invalidate`, and `changeCompositor`
 before it takes `m_takeLock`), with no lock held: that step's own waits all
@@ -1518,8 +1528,8 @@ What WebKit has for compositing, and what the port takes:
   frame the window has not taken when the next is ready is replaced, as
   on any display slower than its frames). Where the card copies the frame
   for the window (`fetchFrame`, above), the frames thread asks for the
-  copy, waits for it there (the frame-ready callback wakes it; a second
-  at most) and then takes the frame, which is no second presenting of it
+  copy, waits for it there (the frame-ready callback wakes it) and then
+  takes the frame, which is no second presenting of it
   (`startFetch`; the time line's "window takes the frame (fetched...)"):
   the window waits for that thread alone, and no loop stands still.
   Resize, a

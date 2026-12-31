@@ -134,6 +134,7 @@ static const unsigned char voyagerIcon[] = { 0 };
 #include <wtf/NeverDestroyed.h>
 #include <wtf/RunLoop.h>
 #include <wtf/Threading.h>
+#include <wtf/threads/BinarySemaphore.h>
 #include <wtf/Condition.h>
 #include <wtf/Lock.h>
 #include <wtf/ThreadSafeRefCounted.h>
@@ -683,6 +684,9 @@ struct Engine {
     // threads of the engine's that serve it.
     std::atomic<uintptr_t> link { 0 };
     RefPtr<Thread> framesThread;
+    // The threads are to end (engineDetach); the frames thread has.
+    std::atomic<bool> leaving { false };
+    BinarySemaphore framesEnded;
     RefPtr<Thread> inputThread;
     // The main thread's loop was told that it has work (RunLoop's wake-up),
     // and has not turned since: one call of the window's library for many.
@@ -1603,17 +1607,21 @@ static void serveFrames(Engine& engine, uintptr_t link)
         IntSize size(width, height);
         Vector<IntRect> damage;
         bool taken = false;
-        bool late = false;
         RefPtr<Door> door = doorOf(engine, want.tab);
-        if (auto* host = door ? door->enter() : nullptr) {
+        bool composed = false;
+        // (A card that has not finished the copy in a second writes there
+        // still: nothing else does, and the window is not answered, until it
+        // has. The door is left between two looks, for a tab that closes.)
+        for (bool onItsWay = true; onItsWay && !engine.leaving.load();) {
+            auto* host = door ? door->enter() : nullptr;
+            if (!host)
+                break;
+            composed = true;
             bool intact = want.intact && paintedDoor == door && paintedSize == size;
             // (Where the card copies it there, the copy is waited for in
             // this call, where nobody's loop stands still for it.)
             taken = host->takeFrameFromAnyThread(pixels, width, height, stride, damage, intact);
-            // (A card that has not finished the copy in a second: the
-            // pixels keep the frame before, and the compositor's callback
-            // has the window ask again when the copy is there.)
-            late = !taken && intact && host->fetching();
+            onItsWay = !taken && host->fetching();
             door->leave();
             if (taken) {
                 paintedDoor = door;
@@ -1621,7 +1629,8 @@ static void serveFrames(Engine& engine, uintptr_t link)
                 if (!damage.isEmpty())
                     noteFrameShown();
             }
-        } else if (!engine.compositing && want.tab) {
+        }
+        if (!composed && !engine.compositing && want.tab) {
             callOnMainRunLoopAndWait([&] {
                 Tab* tab = tabOf(&engine, want.tab);
                 if (!tab)
@@ -1633,7 +1642,7 @@ static void serveFrames(Engine& engine, uintptr_t link)
             paintedDoor = nullptr;
             damage = { IntRect(0, 0, width, height) };
         }
-        if (!taken && !late) {
+        if (!taken) {
             paintedDoor = nullptr;
             uint32_t ground = groundFor(want.dark);
             for (int y = 0; y < height; ++y) {
@@ -1642,7 +1651,7 @@ static void serveFrames(Engine& engine, uintptr_t link)
             }
             damage = { IntRect(0, 0, width, height) };
         }
-        landed.state = taken || late ? 1 : 0;
+        landed.state = taken ? 1 : 0;
         if (damage.size() > mostRects) {
             // (Their bounds: one rectangle the window can name.)
             IntRect bounds;
@@ -1953,11 +1962,15 @@ void engineAttach(Engine* engine, uintptr_t link)
     }
     engine->framesThread = Thread::create("Voyager frames"_s, [engine, link] {
         serveFrames(*engine, link);
+        engine->framesEnded.signal();
     });
     engine->inputThread = Thread::create("Voyager input"_s, [engine, link] {
         serveInput(*engine, link);
     });
 }
+
+// How long the frames thread has to end.
+static constexpr Seconds framesEndWithin = 4_s;
 
 // The window is gone and the tabs are let go: the two threads leave their
 // waits and end. (The link itself stays for as long as the process: the
@@ -1968,9 +1981,24 @@ void engineDetach(Engine* engine)
     uintptr_t link = engine->link.load();
     if (!link)
         return;
+    engine->leaving = true;
     voyager_link_close(link);
-    if (RefPtr thread = std::exchange(engine->framesThread, nullptr))
+    if (RefPtr thread = std::exchange(engine->framesThread, nullptr)) {
+        // (It may be in a copy that a hanging graphics card does not end, or
+        // wait for this thread's loop, --no-compositing: turned for it, and
+        // the program ends without it after a time.)
+        auto until = MonotonicTime::now() + framesEndWithin;
+        while (!engine->framesEnded.waitFor(10_ms)) {
+            if (MonotonicTime::now() >= until) {
+                fprintf(stderr, "voyager: the graphics card does not end its copy; Voyager leaves it\n");
+                MlxProfile::close();
+                _exit(70);
+            }
+            if (!engine->compositing)
+                RunLoop::cycle();
+        }
         thread->waitForCompletion();
+    }
     if (RefPtr thread = std::exchange(engine->inputThread, nullptr))
         thread->waitForCompletion();
 }
