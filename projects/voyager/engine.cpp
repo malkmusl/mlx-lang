@@ -546,8 +546,6 @@ private:
     NoTextChecker m_textCheckerClient;
 };
 
-// A tab: its page, the clicks counted on it, and whether it is to be
-// painted again.
 // A tab's compositor for the threads beside the main one (frames, input):
 // they go in while it is there and say when they have left; the main
 // thread shuts it before it lets the compositor go, and waits until nobody
@@ -594,6 +592,8 @@ private:
     unsigned m_inside WTF_GUARDED_BY_LOCK(m_lock) { 0 };
 };
 
+// A tab: its page, the clicks counted on it, and whether it is to be
+// painted again.
 struct Tab {
     int id { 0 };
     RefPtr<Page> page;
@@ -676,9 +676,12 @@ struct Engine {
     // input thread puts them here; takeWheels).
     Lock wheelsLock;
     Vector<VoyagerInput> wheels WTF_GUARDED_BY_LOCK(wheelsLock);
-    // A frame the card copies has settled (the frames thread waits for it).
+    // A frame the card copies has settled (the frames thread waits for it,
+    // and sees by the count that one did since it last looked). Nothing of
+    // a compositor's is called with this lock held: its callback takes it.
     Lock settleLock;
     Condition settled;
+    uint64_t settles WTF_GUARDED_BY_LOCK(settleLock) { 0 };
     // VOYAGER_TRACE: the shown tab's compositor's counts last written.
     unsigned tracedPaints { 0 };
     unsigned tracedFrames { 0 };
@@ -806,6 +809,7 @@ Tab* makeTab(Engine& engine, LocalFrame* opener, int id = 0)
         tab->host->setFrameReadyCallback([&engine] {
             {
                 Locker locker { engine.settleLock };
+                ++engine.settles;
                 engine.settled.notifyAll();
             }
             signalWindow(engine);
@@ -1550,6 +1554,26 @@ static uint32_t groundFor(bool dark)
     return dark ? mlxForcedDarkColor(SkColors::kWhite).toSkColor() : 0xFFFFFFFF;
 }
 
+// Until the card's copy that HOST gives it is there, a second at most. The
+// compositor is asked without settleLock: it may take a lock of its own for
+// the answer, which a thread that is about to say "settled" can hold.
+static void waitForFetched(Engine& engine, MlxLayerTreeHost& host)
+{
+    auto deadline = MonotonicTime::now() + 1_s;
+    while (true) {
+        uint64_t seen;
+        {
+            Locker locker { engine.settleLock };
+            seen = engine.settles;
+        }
+        if (!host.fetching() || MonotonicTime::now() >= deadline)
+            return;
+        Locker locker { engine.settleLock };
+        if (engine.settles == seen)
+            engine.settled.waitFor(engine.settleLock, 2_ms);
+    }
+}
+
 // ---------------------------------------------------------------------
 // The frames thread: the window's thread asks for the newest frame of a
 // tab in one of its buffers (link.mlx's Want) and waits for the answer;
@@ -1587,12 +1611,8 @@ static void serveFrames(Engine& engine, uintptr_t link)
             // (The card copies it there: waited for here, where nobody's
             // loop stands still for it, and then taken, which is no second
             // presenting of the same frame.)
-            if (intact && host->presentsDirectly() && host->fetchFrame(pixels, width, height, stride)) {
-                Locker locker { engine.settleLock };
-                auto deadline = MonotonicTime::now() + 1_s;
-                while (host->fetching() && MonotonicTime::now() < deadline)
-                    engine.settled.waitFor(engine.settleLock, 2_ms);
-            }
+            if (intact && host->presentsDirectly() && host->fetchFrame(pixels, width, height, stride))
+                waitForFetched(engine, *host);
             taken = host->takeFrame(pixels, width, height, stride, damage, intact);
             door->leave();
             if (taken) {
@@ -1779,8 +1799,11 @@ static void serveInput(Engine& engine, uintptr_t link)
             if (!engine.wakeAsked.exchange(true))
                 voyager_wake_engine(link);
         } else if (input.kind == InputEndScript) {
+            // (No other script of the pages' runs after it either: an
+            // unload handler, the next timer, would hold the end again.)
             if (engine.trace)
                 fprintf(stderr, "voyager: the script that runs is ended\n");
+            commonVM().forbidExecutionOnTermination();
             commonVM().notifyNeedTermination();
         } else if (input.kind == InputLeave) {
             // (The window is closed, and the page's script did not end
@@ -1794,6 +1817,13 @@ static void serveInput(Engine& engine, uintptr_t link)
 void engineAttach(Engine* engine, uintptr_t link)
 {
     engine->link = link;
+    {
+        // What a script that is ended ends with (serveInput's "end the
+        // script"): made here, on the pages' thread. A VM without it takes
+        // the asking and runs the script on.
+        JSC::JSLockHolder lock { commonVM() };
+        commonVM().ensureTerminationException();
+    }
     engine->framesThread = Thread::create("Voyager frames"_s, [engine, link] {
         serveFrames(*engine, link);
     });

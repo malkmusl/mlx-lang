@@ -404,7 +404,7 @@ thread's loop, the thread's own turns are counted by `std.thread`. It
 draws on the CPU into the compositor's shared buffers: the graphics
 card's path keeps its state for one thread, so a window that was offered
 the card (`offerGpu`) is refused with a line on standard error, and
-`runBeside` returns. What the two threads say to each other goes through
+`runBeside` returns an error. What the two threads say to each other goes through
 `std.sync` (channels, `Shared`, atomic words) and a wake the loop watches
 (`std.task.wake`'s `make`, `raise`, `clear`, and `waits` for
 `watchDescriptor`); the compiler refuses a variable both would reach

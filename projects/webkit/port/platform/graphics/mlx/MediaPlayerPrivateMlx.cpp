@@ -587,6 +587,7 @@ void MediaPlayerPrivateMlx::cancelLoad()
         m_playing = false;
         m_clockRunning = false;
         m_clockBase = MediaTime::zeroTime();
+        m_soughtTime = MediaTime::invalidTime();
         m_displayFrom = MediaTime::zeroTime();
         m_showFrame = true;
         m_waitingForTarget = false;

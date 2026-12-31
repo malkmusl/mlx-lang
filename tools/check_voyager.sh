@@ -1495,7 +1495,6 @@ told=$(grep -o "browser-facts .*" "$log" | to_end head -1)
 wanted="browser-facts platform=Linux_x86_64 vendor=AppleComputerInc userAgentData=undefined touchPoints=0 touchEvents=false orientation=undefined language=true cookies=true visualViewport=true sendBeacon=function userActivation=false permissions=function compression=function indexedDB=object mediaSource=true h264=probably webp=1 lazy-near=1 lazy-far=waits"
 [[ "$told" == "$wanted" ]] || { cat "$log" >&2; fail "a page is told \"$told\", not \"$wanted\""; }
 echo "ok   a page is told a desktop browser: no touch, visualViewport, sendBeacon, permissions, H.264 through a media source, WebP; a picture with loading=lazy far below is not fetched"
-echo "check_voyager.sh: all checks passed"
 # 30: the window has a thread of its own (voyager.mlx on a Safe Thread, the
 # pilot and WebCore on the first: projects/voyager/README.md "Threads"). A
 # page whose script computes for six seconds (hang.html, a key starts it)
@@ -1541,8 +1540,9 @@ grep -q "^voyager: engine made tab 1048576$" "$log" || { cat "$log" >&2; fail "t
 echo "ok   while a page's script computes for six seconds the window answers: the compositor's frames are shown (the square from $hang_a to $hang_b), the sidebar folds, Ctrl+T opens a tab, its address takes the keys; the page is said not to answer, and the commands reach it afterwards"
 # 30b: the window closed over a script that never ends (hang.html?forever;
 # the nested compositor ends, and the window's connection with it): the
-# script is asked to end after a second, the process ends without the page
-# after four. Six seconds after the close no Voyager is left.
+# script is ended after a second (the process would end without the page
+# after four). Six seconds after the close no Voyager is left.
+# (tools/check_voyager_window.sh plays the window's thread hard.)
 write_runner "$work/voyager-forever" "file://$repo_root/projects/voyager/tests/hang.html?forever"
 {
     echo "wait 8000"
@@ -1558,5 +1558,6 @@ sleep 6
 left=$(pgrep -f "tests/hang.html?forever" | tr '\n' ' ')
 [[ -z "$left" ]] || { cat "$log" >&2; kill -KILL $left 2> /dev/null; fail "Voyager is still there six seconds after its window closed over a script that never ends"; }
 grep -q "^voyager: the page does not end; its script is asked to$" "$log" || { cat "$log" >&2; fail "the window closed over a script that never ends did not ask it to end"; }
-if grep -q "^voyager: the page did not end; Voyager leaves it$" "$log"; then how="the process ended without the page"; else how="the script ended when asked"; fi
-echo "ok   the window closed over a script that never ends: no Voyager is left six seconds later ($how)"
+if grep -q "^voyager: the page did not end; Voyager leaves it$" "$log"; then cat "$log" >&2; fail "the script that never ends did not end when it was asked to: the process left the page behind"; fi
+echo "ok   the window closed over a script that never ends: the script ended when asked, no Voyager is left six seconds later"
+echo "check_voyager.sh: all checks passed"

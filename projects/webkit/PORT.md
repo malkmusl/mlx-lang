@@ -861,8 +861,11 @@ meet in the process:
   over a page whose script computes scrolls when the script is done. The
   entry of the scrolling thread that needs no main thread goes in here.
   It also ends a script when the window was closed over one that does
-  not return (`VM::notifyNeedTermination`), and the process when that
-  did not help.
+  not return (`VM::notifyNeedTermination`; the exception it ends with,
+  `VM::ensureTerminationException`, is made when the threads start: a
+  VM without it takes the asking and runs on, and WebCore only makes it
+  for workers; `VM::forbidExecutionOnTermination`: nothing of the pages'
+  runs after it), and the process when that did not help.
 
 The compositors' threads tell the window of a frame through
 `voyager_frame_ready` (a word and the window's wake). The link is never
@@ -871,7 +874,12 @@ tools/check_voyager_threads.sh holds the compiler's thread report of
 libvoyager.so's module at no shared variable, for Linux and brixOS, and
 the window's module to calling nothing of the engine's;
 tools/check_voyager.sh, part 30, holds a script of six seconds beside a
-window that answers.
+window that answers; tools/check_voyager_window.sh plays the threads
+hard (MLX_THREAD_CHECK=1).
+
+A lock of the engine's is not held while a compositor is called: the
+compositor's frame-ready callback, which comes from its own thread,
+takes `settleLock`, so the frames thread asks `fetching()` without it.
 
 ## The shape of the port
 

@@ -114,9 +114,16 @@ counts.
 
 A page that does not take the window's commands for a second is said
 not to answer: the window's title gets "(does not answer)" until it
-does. Closing the window always ends Voyager: the page's script is
-asked to end after a second, and after four the process ends without
-it.
+does. Closing the window always ends Voyager: what the user had still
+asked for is done, a script that has not come back after a second is
+ended, with no other of the pages' run after it, and after four seconds
+(a page held by something else than a script) the process ends without
+the page.
+
+Ctrl+C asks the page for its selection and does not wait for it: a
+Ctrl+V right after it, in the page or in the address field, pastes what
+that copy took, whenever the page says it (in the address field the
+keys typed after it wait behind it).
 
 Not yet: the wheel over a page whose script computes scrolls when the
 script is done (the wheel's steps have their own way past the commands
@@ -129,7 +136,10 @@ of the window's own in the trace (1048576 and up).
 `tools/check_voyager_threads.sh` (the compiler's thread report: nothing
 shared, Linux and brixOS; a copy with a shared word is refused) and
 `tools/check_voyager.sh`, part 30 (hang.html: a script of six seconds,
-and one that never ends under a window that is closed).
+and one that never ends under a window that is closed);
+`tools/check_voyager_window.sh` (the same played hard, with the thread
+runtime's checks on: folds, keys and clicks over a page that computes,
+a storm of tabs and sizes, the window closed at any moment).
 
 ## The address field
 
