@@ -14,6 +14,7 @@ const ir = @import("./ir.mlx")
 const ops = @import("./ops.mlx")
 const cfg = @import("./cfg.mlx")
 const client = @import("./client.mlx")
+const vasm = @import("./vasm.mlx")
 const clean = @import("./passes/clean.mlx")
 const verify = @import("./verify.mlx")
 const lir = @import("../../ir/lir.mlx")
@@ -239,9 +240,7 @@ fn placeSlot(p: *Imp, offset: usize) -> usize {
     return at
 }
 
-// One object per distinct offset; then the ones that overlap another, or
-// whose size nobody says, are pinned (they stay memory, any access may
-// alias them).
+// One object per distinct offset.
 fn places(p: *Imp) -> void {
     const f = p.*.f
     var count: usize = 0
@@ -263,7 +262,6 @@ fn places(p: *Imp) -> void {
         at += 1
     }
     if count == 0 { return }
-    var unknown = false
     i = p.*.first
     while i < p.*.end {
         const inst = lir.getInst(p.*.l, i)
@@ -292,24 +290,117 @@ fn places(p: *Imp) -> void {
         }
         i += 1
     }
-    // By their start (the place is [-fixed, -fixed + bytes)).
-    const m = ir.mark(p.*.s)
-    var order: [*]u32 = undefined
-    unsafe { order = @ptrCast([*]u32, ir.alloc(p.*.s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4)) }
-    var n: u32 = 0
     var o: u32 = 0
     while o < f.*.objectCount {
         const object = &f.*.objects[o]
         if object.*.lirBytes == lir.NONE {
             object.*.bytes = 8
             object.*.flags |= ir.O_PINNED | ir.O_ESCAPES
-            if object.*.fixed > 0 { unknown = true }
         } else {
             object.*.bytes = @intCast(u32, object.*.lirBytes)
         }
         if object.*.lirAlign != NONE32 { object.*.alignment = @intCast(u16, object.*.lirAlign) } else if object.*.bytes >= 16 { object.*.alignment = 16 }
-        order[n] = o
-        n += 1
+        o += 1
+    }
+    var h: usize = 0
+    while h < p.*.input.*.hintCount {
+        const hint = p.*.input.*.hints[h]
+        const slot = placeSlot(p, @intCast(usize, @bitCast(u64, hint.offset)))
+        if p.*.placeObjects[slot] != NONE32 { f.*.objects[p.*.placeObjects[slot]].words = hint.words }
+        h += 1
+    }
+}
+
+// How far the loads and stores of every place reach, and whether anything
+// else is made of its address. A place says at least 8 bytes, however few
+// its object has: two ints side by side overlap by what they say, and not
+// by what is read and written.
+fn extents(p: *Imp, reached: [*]u32, other: [*]u8) -> void {
+    const f = p.*.f
+    // Per node: the place + 1 it is an address of, and where in it.
+    var places_of: [*]u32 = undefined
+    var offsets: [*]i64 = undefined
+    unsafe {
+        places_of = @ptrCast([*]u32, ir.alloc(p.*.s, (@intCast(usize, f.*.nodeCount) + 1) * 4, 4))
+        offsets = @ptrCast([*]i64, ir.alloc(p.*.s, (@intCast(usize, f.*.nodeCount) + 1) * 8, 8))
+    }
+    var id: u32 = 0
+    while id < f.*.nodeCount {
+        const n = &f.*.nodes[id]
+        places_of[id] = 0
+        offsets[id] = 0
+        if n.*.op == ops.OADDR {
+            places_of[id] = n.*.a + 1
+            offsets[id] = @intCast(i64, @bitCast(i32, n.*.b))
+        } else if n.*.op == ops.ADD && n.*.a < id && places_of[n.*.a] != 0 && f.*.nodes[n.*.b].op == ops.CONST {
+            const more = @bitCast(i64, ir.constBits(f, n.*.b))
+            if more >= 0 && more < 8 && offsets[n.*.a] >= 0 && offsets[n.*.a] < 8 {
+                places_of[id] = places_of[n.*.a]
+                offsets[id] = offsets[n.*.a] + more
+            }
+        }
+        id += 1
+    }
+    id = 0
+    while id < f.*.nodeCount {
+        const op = f.*.nodes[id].op
+        const count = ir.valueCount(f, id)
+        var k: u32 = 0
+        while k < count {
+            const operand = ir.value(f, id, k)
+            if operand != NONE32 && places_of[operand] != 0 {
+                const o = places_of[operand] - 1
+                if k == 0 && (op == ops.LOAD || op == ops.STORE) && f.*.nodes[id].b == NONE32 {
+                    const m = &f.*.mems[f.*.nodes[id].aux]
+                    const start = offsets[operand] + @intCast(i64, m.*.disp)
+                    if start < 0 || start > 8 {
+                        other[o] = 1
+                    } else if @intCast(u32, @bitCast(u64, start)) + @intCast(u32, m.*.bytes) > reached[o] {
+                        reached[o] = @intCast(u32, @bitCast(u64, start)) + @intCast(u32, m.*.bytes)
+                    }
+                } else if k != 0 || op != ops.ADD || places_of[id] == 0 {
+                    other[o] = 1
+                }
+            }
+            k += 1
+        }
+        id += 1
+    }
+}
+
+// The places that overlap another, or whose size nobody says, are pinned
+// (they stay memory, any access may alias them).
+fn overlaps(p: *Imp) -> void {
+    const f = p.*.f
+    if f.*.objectCount == 0 { return }
+    const m = ir.mark(p.*.s)
+    var reached: [*]u32 = undefined
+    var other: [*]u8 = undefined
+    unsafe {
+        reached = @ptrCast([*]u32, ir.alloc(p.*.s, @intCast(usize, f.*.objectCount) * 4, 4))
+        other = ir.alloc(p.*.s, @intCast(usize, f.*.objectCount), 1)
+    }
+    var each: u32 = 0
+    while each < f.*.objectCount {
+        reached[each] = 0
+        other[each] = 0
+        each += 1
+    }
+    extents(p, reached, other)
+    // By their start (the place is [-fixed, -fixed + bytes)).
+    var unknown = false
+    var order: [*]u32 = undefined
+    unsafe { order = @ptrCast([*]u32, ir.alloc(p.*.s, (@intCast(usize, f.*.objectCount) + 1) * 4, 4)) }
+    var n: u32 = 0
+    var o: u32 = 0
+    while o < f.*.objectCount {
+        const object = &f.*.objects[o]
+        if object.*.flags & ir.O_FRAME != 0 && (object.*.lirBytes == lir.NONE || other[o] != 0 || reached[o] != 0) {
+            if object.*.lirBytes == lir.NONE && object.*.fixed > 0 { unknown = true }
+            if object.*.lirBytes <= 8 && other[o] == 0 && reached[o] < object.*.bytes { object.*.bytes = reached[o] }
+            order[n] = o
+            n += 1
+        }
         o += 1
     }
     var gap: u32 = n / 2
@@ -346,13 +437,6 @@ fn places(p: *Imp) -> void {
         k += 1
     }
     ir.release(p.*.s, m)
-    var h: usize = 0
-    while h < p.*.input.*.hintCount {
-        const hint = p.*.input.*.hints[h]
-        const slot = placeSlot(p, @intCast(usize, @bitCast(u64, hint.offset)))
-        if p.*.placeObjects[slot] != NONE32 { f.*.objects[p.*.placeObjects[slot]].words = hint.words }
-        h += 1
-    }
 }
 
 // --- one instruction ---
@@ -544,6 +628,21 @@ fn external(p: *Imp, index: usize, inst: lir.Inst, t: *const client.TypeInfo) ->
         const node = emit(p, ops.MEMZERO, ops.T_NONE, to, NONE32, @intCast(u32, x.payload))
         f.*.nodes[node].aux = ir.addMem(f, 0, 0, 1, 0, ir.CLS_WORLD)
         return NONE32
+    }
+    // (v128 values: only the fast back end's own code has registers for
+    // them.)
+    if x.kind == client.X_CODE && inst.arg2 <= 3 && t.*.class != client.CLASS_FLOAT && t.*.class != client.CLASS_TUPLE && p.*.s.*.config.backend == client.BACKEND_X86 {
+        var given: [3]u32 = undefined
+        var n: usize = 0
+        while n < inst.arg2 {
+            given[n] = intVal(p, lir.getExtra(p.*.l, inst.arg1 + n), inst.opcode)
+            if p.*.fail != OK { return NONE32 }
+            n += 1
+        }
+        var given_view: [*]const u32 = undefined
+        unsafe { given_view = @ptrCast([*]const u32, &given) }
+        var result: u32 = NONE32
+        if vasm.translate(f, p.*.cur, x.code, x.codeLength, given_view, @intCast(u32, inst.arg2), p.*.reads[index] != 0, &result) { return result }
     }
     const count = @intCast(u32, inst.arg2)
     const start = ir.list(f, ir.OPAQUE_HEAD + count)
@@ -1055,6 +1154,7 @@ pub fn run(s: *ir.Session, input: *const client.FunctionInput, out: **ir.Func) -
         if f.*.blocks[b].first == NONE32 { return R_LABEL }
         b += 1
     }
+    overlaps(p)
     cfg.buildEdges(f)
     const dropped = clean.unreachable(f)
     if !verify.check(f, "import") { return R_UNSOUND }

@@ -34,6 +34,10 @@
 #     one a call may keep is not (tests/fx/borrow.fx);
 #   - an object that is one copy of constant data is read there, one the
 #     program can tell from it is not (tests/fx/images.fx);
+#   - 128-bit values: the vector passes make rows of lanes of scalars and
+#     leave what is no row (tools/check_fx_vector.sh, random rows too);
+#     the verifier refuses a lane that is not there and a width no wide
+#     access has (tests/fx/verify/vector*.fx);
 #   - the parallel copy resolver orders 300 random sets of moves so that
 #     doing them one after another gives what doing them at once gives;
 #   - the register allocation takes random machine functions, its
@@ -104,6 +108,7 @@ cmp -s "$tests/mem2reg.expected" "$work/mem2reg.out" || fail "mem2reg makes othe
 "$fx" compare "$tests/ops.fx" "$work/all.fx" > "$work/all.cmp" || fail "the passes change what a function does: $(grep different "$work/all.cmp")"
 echo "ok   mem2reg promotes four functions' slots and leaves two (an address given away, a narrower read); the passes keep what every test function does"
 tools/check_fx_scalar.sh "$fx" || fail "the scalar passes (tools/check_fx_scalar.sh)"
+tools/check_fx_vector.sh "$fx" || fail "the vector passes (tools/check_fx_vector.sh)"
 
 "$fx" pass sroa,mem2reg,dce,clean "$tests/sroa.fx" > "$work/sroa.out" || fail "sroa: $(tail -1 "$work/sroa.out")"
 cmp -s "$tests/sroa.expected" "$work/sroa.out" || fail "sroa makes otherwise: $(diff "$tests/sroa.expected" "$work/sroa.out" | head -8)"
@@ -409,6 +414,11 @@ done
 for name in opaque_constant opaque_same opaque_address opaque_double; do
     [[ $(in_func "$name" | grep -c '= opaque ') == 1 ]] || fail "barriers: $name has no opaque value: $(in_func "$name" | head -20)"
 done
+# Places of the frame that only overlap by the eight bytes the front end
+# says for each are no longer pinned to memory (smallplaces.c).
+MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_RA=scan MLX_FX_DUMP=unpack:import "$cc" -O2 -c -o "$work/places.o" compiler/cc/tests/smallplaces.c > "$work/places.fx" 2>&1 || fail "smallplaces.c does not compile with MLX_FX_DUMP"
+grep -q '^func @unpack ' "$work/places.fx" || fail "smallplaces: unpack is not dumped"
+! grep -q ' pinned' "$work/places.fx" || fail "smallplaces: a place of unpack is pinned: $(grep ' pinned' "$work/places.fx" | head -3)"
 echo "ok   the LIR's fence of the compiler's order, keep_alive and opaque_value come in and go out: 9 functions of barriers.c keep theirs through the passes"
 
 if [[ ${1:-} == --cpp ]]; then

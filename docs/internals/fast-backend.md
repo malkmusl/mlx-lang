@@ -37,7 +37,9 @@ on whole programs without the steps behind it.
   nothing is written back. The compiler's own code is the old back end's.
 
 A function is refused, and counted by reason, when it holds what the
-importer does not model: an asm block, an instruction only mlx4 makes,
+importer does not model: an asm block (but one instruction without
+operands, `int3`, `pause`, a fence, is an opaque text, and
+`__builtin_trap()` a trap), an instruction only mlx4 makes,
 checked arithmetic, an allocation of an arena or region, a tuple that is
 no struct result, parameters beyond the registers, a call that is not of
 the C convention, or more nodes than `MLX_FX_MAX_NODES`.
@@ -49,8 +51,8 @@ the C convention, or more nodes than `MLX_FX_MAX_NODES`.
 uses of a value.
 
 - A `Func` is blocks of nodes. A node is an operation with up to three
-  operands, a type (`i64`, `f32`, `f64`, or a two-word tuple for a
-  struct returned in registers) and a side record for memory accesses,
+  operands, a type (`i64`, `f32`, `f64`, `v128`, or a two-word tuple for
+  a struct returned in registers) and a side record for memory accesses,
   calls, switches and opaque instructions.
 - An edge is a block and the number of one of its successors, so two
   edges between the same two blocks stay two. A `brif` has successor 0
@@ -185,6 +187,13 @@ Built:
   no division, not a branch with a cold way; a float phi only where
   `Config.floatChoice` says the back end has minss and maxss and the
   choice is one).
+  no division, no float phi, not a branch with a cold way).
+- `passes/copies.mlx`: a call of `memcpy` with a known size up to 64
+  bytes, or of `memset` with zeros, becomes the operation, which the
+  passes over objects take apart.
+  A call of `fmin`, `fmax`, `fabs` or an `f` form of them is an
+  operation too (`fmin.1`: of a number and a NaN the number; three
+  instructions, `ucomiss b, b; jp; minss a, b`).
 - `passes/narrow.mlx`: extensions and masks that change only bits no
   reader can tell (known bits first, then the mask of read bits of
   every value). No 32-bit forms yet: the interpreter and the exporter
@@ -345,6 +354,10 @@ arithmetic, count of leading zeros, byte swap) or reaches its step
 limit gives no verdict; that is counted, never taken for "the same".
 A load from constant data whose bytes the client cannot say (a
 relocation) gives one fixed number per place.
+meets what the interpreter does not model (32-bit value types, the
+packed conversions, square roots and reciprocals, square root, rounding,
+checked arithmetic, count of leading zeros, byte swap) or reaches its
+step limit gives no verdict; that is counted, never taken for "the same".
 
 ## Switches
 
@@ -355,7 +368,7 @@ All are environment variables of mlx-cc; mlx4 reads `MLX_FX` and
 |---|---|
 | `MLX_FX=0\|1\|2` | off; on without the inliner and the loop passes; all passes |
 | `MLX_FX_VERIFY=0\|1\|2` | the verifier: never; after a pass that changed something (default); after every pass, and memory given back to the arena is overwritten with 0xA5, so that a pass reading what it gave back fails at once |
-| `MLX_FX_SELFCHECK=N` | after every pass, compare with the form before it on N inputs |
+| `MLX_FX_SELFCHECK=N` | after every pass, compare with the form before it on N inputs; with `MLX_FX_DUMP` a difference shows how both runs ended and both texts |
 | `MLX_FX_PASSES=-gvn,+licm,none,all` | passes off and on by name |
 | `MLX_FX_FUNCTION=TEXT` | only functions whose name holds TEXT |
 | `MLX_FX_LIMIT=N` | only the first N functions |
@@ -401,7 +414,8 @@ the register allocation on 600 random machine functions (each
 allocated, checked and simulated, 3600 wrong allocations for the
 checker),
 the scalar passes against `tests/fx/scalar` and on 2000 random
-functions (`tools/check_fx_scalar.sh`),
+functions (`tools/check_fx_scalar.sh`), the vector passes against
+`tests/fx/vector` and on 1000 random ones (`tools/check_fx_vector.sh`),
 and builds and runs the C test programs of `compiler/cc/tests` (with
 `--cpp` the C++ ones too) with `MLX_FX=1`, the verifier and the
 comparison after every pass.
@@ -417,6 +431,10 @@ installed; `random_arith.py` (values at their edges), `random_memory.py`
 several readers of different widths) and `random_lent.py` (objects lent
 to calls that give them back or keep them) make as many C programs of small
 functions. A test program that a fault of fx
+installed; `random_arith.py` (values at their edges) and
+`random_memory.py` (accesses that meet) make as many C programs of small
+functions, `random_vectors.py` as many C++ ones over values of 128 bits.
+A test program that a fault of fx
 came down to is `compiler/cc/tests/fx*.c`.
 
 ## The register allocation
@@ -530,6 +548,11 @@ chose between what came in and itself is what came in.
   constant data (the length of a literal counted by a loop, a hash of a
   name) is run by the compiler, up to 1024 turns: its last turn stays,
   entered with the values it has then, and folds away.
+  turns (turns x nodes at most 64) is laid out turn after turn. A loop
+  over lanes (one block that calls nothing) may have 16 turns and 96
+  nodes, 48 when it stores nothing, where the client takes vectors;
+  there the counters and the arithmetic on them alone do not count, for
+  they are constants in every copy.
 - switches: a tree of `brif (icmp x, constant)` over one value is asked
   what it does by walking it for every constant it compares with, the
   neighbours of each and the ends of the number line. Dense (5 runs of
@@ -571,6 +594,132 @@ has functions where the pass must act and ones where it must not. With
 comparison after every pass. `mlx-fx` acts as the table-making back end.
 
 ## The machine code
+## 128-bit values
+
+A `v128` lives in an xmm register from its load to its store, over
+calls in a 16-byte slot. `vops.mlx` is the table of the operations: a
+`vop`'s number is the encoding of its SSE or SSE2 instruction with its
+immediate, so the selection writes it as it is and the interpreter's
+meaning of it stands beside the name. `vsplat`, `vextract`, `vinsert`
+and `vconst` move lanes; a `v128` load may read 4 or 8 bytes (zeros
+above them), a store writes all sixteen. `fmin` and `fmax` are `a < b ? a
+: b` and `a > b ? a : b`, the second operand for a NaN and for two
+zeros, as minss and maxss have it (`fmin.1`, `fmax.1`: C's, the first
+operand when the second is a NaN). Everything is plain x86-64.
+
+- **The client's vectors.** mlx-cc writes its vector types and the SSE
+  intrinsics as fixed instruction bytes over addresses. `vasm.mlx` reads
+  those bytes back into `vop`s over loads and stores (`Client.external`
+  answers `X_CODE`); a sequence it does not know stays opaque.
+- **Whole copies.** With `MLX_FX` mlx-cc copies and assigns an object
+  of a trivially copyable class by its bytes, constructors or not
+  (`cpp.mlx`, `copiedWhole`: the members fill it, none is `const`,
+  `volatile`, a reference or a bit-field), and a copy of bytes reads
+  sixteen before it writes them (`ir.mlx`, `copyBytes`): field by field
+  the source might overlap the target for all anybody after the front
+  end knows, and no row could be made of the copy.
+- `passes/floats.mlx`: a choice between two floats by their own compare
+  (a phi, a select of the bits, `(a & m) | (b & ~m)`, a load through the
+  address `std::min` chose) becomes `fmin` or `fmax`. `<=` and `>=` stay
+  a branch: they choose the other zero. A float that went through
+  integer registers only to come back is itself. Arithmetic and
+  conversions of constants are done here, except a division by zero and
+  whatever is no normal number or zero before or after: those stay for
+  the program to run into. A division by a power of two becomes the
+  product with its reciprocal, where both are normal numbers. `x - 0`,
+  `x + -0`, `x * 1` and `x / 1` are `x`, here and for whole vectors
+  (`x + 0` and `x - -0` are not: they make `+0` of `-0`).
+- **Constants from memory.** A float or vector constant is a node of
+  its own type (`const` of `f32`, `f64`; `vconst`). The selection writes
+  zero as `pxor`, a float that is only stored as an integer immediate,
+  and the rest as reads of the client's pool (`Client.resolve` with
+  `G_CONSTANT`: 4, 8 or 16 bytes, each value once in the program): as
+  the memory operand of the packed operation that alone reads it, else
+  as one load the allocator may repeat instead of a spill. The load
+  stands with the reader unless the reader is in a deeper loop. With
+  more than eight vector constants (`manyConstants`) none is taken out of
+  a loop: each is read where it is used, as the operand of the operation
+  where that can be, and the registers hold the values.
+- **Signs.** A float whose sign bit is turned, cleared or set through
+  its bits (`-x`, `fabs`, `copysign` of a constant) is one `xorps`,
+  `andps` or `orps` with a constant, and a row of such floats is put
+  together from floats, not from words through the integer registers.
+- `passes/vector.mlx` holds three passes. `vector` puts a row of
+  sixteen bytes that was taken apart lane by lane together again and
+  drops moves of lanes that change nothing; it runs in the summaries too,
+  so that an inlined body brings its rows whole. `slp` takes stores that
+  fill sixteen neighbouring bytes of one block, asks of each lane where
+  its bits come from (through shifts, masks, extensions, interleavings),
+  and builds the row from the leaves up: a load of 16, 8 or 4 bytes, a
+  splat, a constant, one operation on two rows, a widening or narrowing
+  of bytes, a shuffle. `pack` is `slp` in a body callers may take
+  (`early`): it only makes rows that are whole operations, since a caller
+  may yet see through the scalars.
+- **Halves.** What does not fill sixteen bytes is tried with eight,
+  four and two: two floats, two 32-bit integers or their conversions are
+  one operation on the low half of a register, and stores of constants,
+  of one value's bytes in their order or of neighbouring bytes of memory
+  become one store of a word. A struct of two floats or integers comes
+  and goes in one register: its `f64` or `i64` is taken as a row
+  where both halves are used alike, and a word put together from two
+  equal operations is the low half of one (`pair`). Division and square
+  root only fill rows whose every lane is asked for. The selection asks
+  which values have a reader of their upper eight bytes (`upperHalves`);
+  the others are not cleared there, as an operation on packed floats does
+  not care what the unread lanes hold (it may set the exception flags for
+  them, as clang's and g++'s code does).
+- **Rows over a join.** Four stores whose values are phis of the stores'
+  own block (a struct filled in one of two arms), read by nobody else,
+  become one phi of 128 bits (`joined`): each of up to four arms makes
+  its row at its end, by the same rules or from its scalars side by
+  side, when that costs no more than the stores and moves that go. An
+  arm that may go elsewhere too, and a phi that is its own operand, keep
+  the scalars.
+- **The bytes somebody reads.** Before its other rules `vector` asks
+  which bytes of every value of 128 bits have a reader (`unread`: from
+  the readers back to the values, over phis, until nothing changes). An
+  operand none of whose bytes is read becomes zeros, a lane put in that
+  nobody takes out is not put in. A vector filled lane by lane in a loop
+  is thus no longer carried around from turn to turn, and the operation
+  that starts from it waits for nothing. An integer lane that is known
+  not to be negative (a masked or shifted vector) is converted to a float
+  as a row like a signed one. A vector taken apart into its two words and
+  put together again is that vector.
+- **Who reads a value** is kept up to date from row to row (`settle`:
+  what was made, what went, what was forwarded), not counted anew: a
+  function of a hundred thousand nodes has hundreds of rows. With
+  `MLX_FX_VERIFY=2` the kept counts are compared with a count anew.
+- **Neighbours of an address with several varying parts**
+  (`pixels + dy * stride + dx`): two accesses whose addresses go through
+  the same add node, by the same index, differ by their constants alone
+  (`alias.oneBase`). They are apart, or neighbours of a row, like two
+  fields of one object.
+- **Small places side by side.** The front end says at least eight
+  bytes for every place of the frame, so a float and the vector it is put
+  into every lane of overlap by what is said. The import takes, for a
+  place of up to eight bytes of which only loads and stores are made,
+  what these reach (`import_lir.mlx`, `extents`); only what overlaps then
+  is pinned to memory.
+- A row is made when what it costs is less than the scalars that die
+  with it; a scalar somebody else still reads is not counted as saved. The
+  seeds may move together only when nothing between them may read or
+  write their bytes (`alias.mlx`). A wide load is not made over bytes that
+  narrower stores in reach wrote just before: the processor would wait
+  for them.
+
+`tools/check_fx_vector.sh` runs `tests/fx/vector` and random rows of
+lanes and random operations on 128-bit values through the passes;
+`compiler/cc/tests/vectorrows.c` is the C program for wide values over
+calls, in loops, beyond sixteen at a time, and for the rows that must
+stay as they are written, `pairs.c` the one for structs of two and four
+fields and merged stores, `vectorlanes.c` for vectors read and written
+lane by lane, `flippedfloats.c` for signs, `smallplaces.c` for the
+places of the frame that lie side by side.
+
+Not built: reductions (a row added up), four scalars carried around a
+loop as one row, anything beyond SSE2.
+
+## Not built yet
 
 What `x86/select.mlx` and the steps behind it make of the finished SSA
 form. `MLX_FX_DUMP=NAME:mir`, `:ra` and `:code` show a function's

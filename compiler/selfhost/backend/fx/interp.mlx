@@ -29,6 +29,7 @@ const client = @import("./client.mlx")
 const libcalls = @import("./passes/libcalls.mlx")
 const alias = @import("./alias.mlx")
 const summary = @import("./summary.mlx")
+const vops = @import("./vops.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -341,6 +342,11 @@ fn floatOf(m: *Machine, id: u32) -> f64 {
 
 fn floatBinary(m: *Machine, n: *ir.Node) -> u64 {
     const op = n.*.op
+    if op == ops.FMIN || op == ops.FMAX {
+        if n.*.flags & ops.F_NUMBER != 0 && compareFloat(ops.P_EQ, floatOf(m, n.*.b), floatOf(m, n.*.b)) == 0 { return val(m, n.*.a) }
+        const less = compareFloat(if op == ops.FMIN { ops.P_LT } else { ops.P_GT }, floatOf(m, n.*.a), floatOf(m, n.*.b))
+        return val(m, if less != 0 { n.*.a } else { n.*.b })
+    }
     if n.*.ty == ops.T_F32 {
         const a = f32of(val(m, n.*.a))
         const b = f32of(val(m, n.*.b))
@@ -435,6 +441,32 @@ fn calleeHash(m: *Machine, value: u64) -> u64 {
         }
     }
     return mix(0xCA11, value)
+}
+
+// A call of fmin, fmax, fabs or an f form of them: its value (copies
+// puts the operation in its place).
+fn libraryNumber(m: *Machine, id: u32, out: *u64) -> bool {
+    const f = m.*.f
+    const ty = f.*.nodes[id].ty
+    const record = &f.*.calls[f.*.nodes[id].aux]
+    if record.*.sym == NONE32 || !ops.isFloat(ty) || record.*.argCount == 0 || record.*.argCount > 2 { return false }
+    const single = ty == ops.T_F32
+    const x = f.*.lists[record.*.args]
+    if f.*.nodes[ir.resolve(f, x)].ty != ty { return false }
+    if record.*.argCount == 1 {
+        if !ir.isNamed(f, record.*.sym, if single { "fabsf" } else { "fabs" }) { return false }
+        out.* = val(m, x) & (if single { 0x7FFFFFFF } else { 0x7FFFFFFFFFFFFFFF })
+        return true
+    }
+    const y = f.*.lists[record.*.args + 1]
+    if f.*.nodes[ir.resolve(f, y)].ty != ty { return false }
+    const least = ir.isNamed(f, record.*.sym, if single { "fminf" } else { "fmin" })
+    if !least && !ir.isNamed(f, record.*.sym, if single { "fmaxf" } else { "fmax" }) { return false }
+    const a = floatOf(m, x)
+    const b = floatOf(m, y)
+    const first = compareFloat(ops.P_EQ, b, b) == 0 || compareFloat(if least { ops.P_LT } else { ops.P_GT }, a, b) != 0
+    out.* = val(m, if first { x } else { y })
+    return true
 }
 
 // A call the model cannot run: the trace takes what the callee sees,
@@ -538,13 +570,58 @@ fn rmw(op: u8, old: u64, operand: u64) -> u64 {
     return old ^ operand
 }
 
+// A node of 128 bits, or of a lane: its low word (or its scalar), the
+// high one in `seconds`.
+fn packedOp(m: *Machine, id: u32) -> u64 {
+    const f = m.*.f
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    if op == ops.VCONST {
+        m.*.seconds[id] = ir.constHigh(f, id)
+        return ir.constLow(f, id)
+    }
+    const a = ir.resolve(f, n.*.a)
+    var x: vops.Pair = undefined
+    var y: vops.Pair = undefined
+    var out: vops.Pair = undefined
+    x.lo = m.*.values[a]
+    x.hi = m.*.seconds[a]
+    y.lo = 0
+    y.hi = 0
+    if op == ops.VSPLAT {
+        out.lo = 0
+        out.hi = 0
+        var k: u32 = 0
+        while k * n.*.b < 16 {
+            vops.put(&out, n.*.b, k, x.lo)
+            k += 1
+        }
+    } else if op == ops.VEXTRACT {
+        return vops.lane(&x, n.*.c, n.*.b)
+    } else if op == ops.VINSERT {
+        out = x
+        vops.put(&out, n.*.c >> 8, n.*.c & 255, val(m, n.*.b))
+    } else {
+        if n.*.b != NONE32 {
+            y.lo = val(m, n.*.b)
+            y.hi = m.*.seconds[ir.resolve(f, n.*.b)]
+        }
+        if !vops.eval(vops.kindOf(n.*.c), vops.immOf(n.*.c), &x, &y, &out) {
+            m.*.status = UNSUPPORTED
+            return 0
+        }
+    }
+    m.*.seconds[id] = out.hi
+    return out.lo
+}
+
 // One node that is no terminator and no phi.
 fn step(m: *Machine, id: u32) -> void {
     const f = m.*.f
     const n = &f.*.nodes[id]
     const op = n.*.op
     var r: u64 = 0
-    if n.*.ty == ops.T_I32 || n.*.ty == ops.T_V128 || n.*.ty == ops.T_V256 {
+    if n.*.ty == ops.T_I32 || n.*.ty == ops.T_V256 {
         m.*.status = UNSUPPORTED
         return
     }
@@ -620,7 +697,7 @@ fn step(m: *Machine, id: u32) -> void {
         r = compare(n.*.flags, val(m, n.*.a), val(m, n.*.b))
     } else if op == ops.FCMP {
         r = compareFloat(n.*.flags, floatOf(m, n.*.a), floatOf(m, n.*.b))
-    } else if op == ops.FADD || op == ops.FSUB || op == ops.FMUL || op == ops.FDIV {
+    } else if op == ops.FADD || op == ops.FSUB || op == ops.FMUL || op == ops.FDIV || op == ops.FMIN || op == ops.FMAX {
         r = floatBinary(m, n)
     } else if op == ops.ITOF && (n.*.ty == ops.T_F64 || val(m, n.*.a) +% 0x20000000000000 <= 0x40000000000000) {
         r = if n.*.ty == ops.T_F64 { bits64(doubleOf(val(m, n.*.a))) } else { bits32(@floatCast(f32, doubleOf(val(m, n.*.a)))) }
@@ -633,6 +710,18 @@ fn step(m: *Machine, id: u32) -> void {
     } else if op == ops.BITCAST {
         r = val(m, n.*.a)
         if n.*.ty == ops.T_F32 { r = r & 0xFFFFFFFF }
+    } else if op == ops.VCONST || op == ops.VOP || op == ops.VSPLAT || op == ops.VEXTRACT || op == ops.VINSERT {
+        r = packedOp(m, id)
+    } else if n.*.ty == ops.T_V128 && op == ops.LOAD {
+        const at = address(m, id)
+        const bytes = f.*.mems[n.*.aux].bytes
+        r = read(m, at, if bytes == 4 { 4 } else { 8 })
+        if beyond(m, id, at, bytes) { m.*.strayed = true }
+        m.*.seconds[id] = if m.*.status == DONE && bytes == 16 { read(m, at +% 8, 8) } else { 0 }
+    } else if op == ops.STORE && f.*.mems[n.*.aux].bytes == 16 {
+        const at = address(m, id)
+        write(m, at, 8, val(m, n.*.c))
+        if m.*.status == DONE { write(m, at +% 8, 8, m.*.seconds[ir.resolve(f, n.*.c)]) }
     } else if op == ops.LOAD || op == ops.ALOAD {
         const mem = &f.*.mems[n.*.aux]
         const at = address(m, id)
@@ -656,6 +745,7 @@ fn step(m: *Machine, id: u32) -> void {
             write(m, to +% k, 1, 0)
             k += 1
         }
+    } else if op == ops.CALL && libraryNumber(m, id, &r) {
     } else if op == ops.ARMW {
         const mem = &f.*.mems[n.*.aux]
         const at = address(m, id)

@@ -16,16 +16,19 @@
 # meet at any offset, accesses over each other, copies, whole structs,
 # locals whose address leaves in one branch), on values and addresses
 # with several readers of different widths (tools/fx/random_forms.py: for
-# the selection of instructions) and of functions that lend their objects
+# the selection of instructions), of functions that lend their objects
 # to calls (tools/fx/random_lent.py: callees that give them back or keep
-# them). Where a g++ is installed its -O0 is the reference too; it only
-# compares, nothing is built with it.
+# them) and on values of 128 bits (tools/fx/random_vectors.py: SSE2's
+# intrinsics, GCC's vectors, lanes one by one). Where a g++ is installed
+# its -O0 is the reference too; it only compares, nothing is built with
+# it.
 #
 #   tools/check_fx_random.sh [COUNT] [FIRST_SEED] [SIZE]    (40, 1, 1.0)
 #
 # A program that differs is named by its seed: tools/fx/random_program.py
 # SEED SIZE (random_arith.py SEED, random_memory.py SEED,
-# random_forms.py SEED, random_lent.py SEED) writes it again.
+# random_forms.py SEED, random_lent.py SEED, random_vectors.py SEED)
+# writes it again.
 set -euo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
@@ -101,13 +104,18 @@ for ((seed = first; seed < first + count; seed++)); do
 done
 echo "ok   $done_count random programs from seed $first, size $size: the same from ${gxx:+g++ -O0, }MLX_FX=0, 1, 2 and from halves of both ($left left out)"
 
-source=p.c
-for kind in random_arith.py random_memory.py random_forms.py random_lent.py; do
+for kind in random_arith.py random_memory.py random_forms.py random_lent.py random_vectors.py; do
+    source=p.c
+    language=c
+    if [[ $kind == random_vectors.py ]]; then
+        source=p.cpp
+        language=c++
+    fi
     for ((seed = first; seed < first + count; seed++)); do
-        python3 "tools/fx/$kind" "$seed" > "$work/p.c"
+        python3 "tools/fx/$kind" "$seed" > "$work/$source"
         reference=old
         if [[ -n $gxx ]]; then
-            "$gxx" -x c -O0 -w -fwrapv -fno-strict-aliasing -ffp-contract=off -o "$work/reference" "$work/p.c" 2> "$work/err" || fail "seed $seed ($kind) is no C to g++: $(head -3 "$work/err")"
+            "$gxx" -x "$language" -O0 -w -fwrapv -fno-strict-aliasing -ffp-contract=off -o "$work/reference" "$work/$source" 2> "$work/err" || fail "seed $seed ($kind) is no $language to g++: $(head -3 "$work/err")"
             run "$work/reference" g++
             reference=g++
         fi

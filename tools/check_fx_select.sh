@@ -110,13 +110,13 @@ for name in m_float_bits m_double_bits m_bits_float; do
     hasnot "$name" '^movq'
 done
 echo "ok   the bits of a float in memory go into the register they are wanted in"
-[[ $(code m_point_sum | grep -c '^picks') == 2 && $(code m_point_sum | grep -c '^pairs') == 1 ]] || fail "m_point_sum: not two picks and one pairs: $(code m_point_sum | tr '\n' ';')"
-hasnot m_point_sum '^(movq|shr|shl|or)'
+[[ $(code m_point_sum | grep -c '^packed') == 1 ]] || fail "m_point_sum: not one addition of both: $(code m_point_sum | tr '\n' ';')"
+hasnot m_point_sum '^(movq|shr|shl|or|picks|pairs)'
 hasnot m_point_above '^(movq|shr)'
-has m_point_store '^pairs'
+has m_point_store '^(pairs|movs\.4 [^;]*\*1\+4)'
 hasnot m_point_store '^(movq|shl|or)'
 hasnot m_point_wide '^pairs'
-echo "ok   two floats in one register are taken apart and put together there, not by way of an integer"
+echo "ok   two floats in one register are added together as they are, taken apart and put together there, not by way of an integer"
 hasnot m_float_calls '^movs\.8 [^,]*@xmm[^,]*, [^,]*@xmm'
 echo "ok   a call's result that is kept in memory is stored from the register it is made in"
 only m_equal_memory ucomis
