@@ -78,6 +78,9 @@ static char *(*volatile p_stpncpy)(char *, const char *, size_t) = stpncpy;
 static char *(*volatile p_strncat)(char *, const char *, size_t) = strncat;
 static wchar_t *(*volatile p_wmemchr)(const wchar_t *, wchar_t, size_t) = wmemchr;
 static size_t (*volatile p_wcslen)(const wchar_t *) = wcslen;
+static size_t (*volatile p_wcsnlen)(const wchar_t *, size_t) = wcsnlen;
+// (glibc's reads the wrong elements of a text that is not on 4 bytes.)
+extern size_t mlxlibc_version(void) __attribute__((weak));
 
 // The whole left area is as `wanted` says.
 static void area_is(const char *what, long a, long b, long c) {
@@ -163,8 +166,21 @@ static void bytes(void) {
         for (int i = 0; i < n; i += n > 300 ? 97 : 1) {
             t[i] = 1; if (p_wmemchr(t, 1, n) != t + i) bad("wmemchr", n, edge, i);
             t[i] = 0; if (p_wcslen(t) != (size_t)i) bad("wcslen", n, edge, i);
+            if (p_wcsnlen(t, n) != (size_t)i || p_wcsnlen(t, i) != (size_t)i || p_wcsnlen(t, (size_t)-1) != (size_t)i) bad("wcsnlen", n, edge, i);
             t[i] = 0x01010101; checks++;
         }
+        if (p_wcsnlen(t, n) != (size_t)n) bad("wcsnlen: no end", n, edge, 0);
+    }
+    // Wide characters that do not lie on 4 bytes.
+    if (mlxlibc_version) for (int off = 1; off < 36; off++) for (int n = 0; n < 90; n++) {
+        if (off % 4 == 0) continue;
+        u8 *t = left + ROOM - 4 * (n + 1) - off; int end = 0, wide = 0x05060708;
+        memset(left, 1, ROOM);
+        memcpy(t + 4 * n, &end, 4);
+        if (p_wcslen((wchar_t *)t) != (size_t)n || p_wcsnlen((wchar_t *)t, n + 1) != (size_t)n || p_wcsnlen((wchar_t *)t, n) != (size_t)n) bad("wcslen: off 4", n, off, 0);
+        memcpy(t + 4 * n, &wide, 4);
+        if ((u8 *)p_wmemchr((wchar_t *)t, wide, n + 1) != t + 4 * n || p_wmemchr((wchar_t *)t, wide, n)) bad("wmemchr: off 4", n, off, 0);
+        checks++;
     }
 }
 
