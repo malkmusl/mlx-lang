@@ -159,6 +159,7 @@ mlx-fx pass NAMES FILE        the passes, each verified and compared by the inte
 mlx-fx apply NAMES FILE       the same without the comparison
 mlx-fx run FILE [ARG...]      mlx-fx compare A B
 mlx-fx pcopy MOVES [SCRATCH]
+mlx-fx random-mir SEED COUNT [SIZE] [show]    the register allocation on random machine functions
 ```
 
 `tools/check_fx.sh` compiles every module with mlx4 and with mlx0,
@@ -166,9 +167,79 @@ reads and verifies `tests/fx/*.fx`, expects the verifier to refuse each
 function of `tests/fx/verify` with the message beside it, runs the
 interpreter against `tests/fx/ops.expected`, mem2reg against
 `tests/fx/mem2reg.expected`, the parallel copies on 302 sets of moves,
+the register allocation on 600 random machine functions (each
+allocated, checked and simulated, 3600 wrong allocations for the
+checker),
 and builds and runs the C test programs of `compiler/cc/tests` (with
 `--cpp` the C++ ones too) with `MLX_FX=1`, the verifier and the
 comparison after every pass.
+
+## The register allocation
+
+`ra/scan.mlx` (`allocate`) gives every operand of a machine function a
+register or a slot and puts in the moves between them; `ra/check.mlx`
+proves the result. The parts, in the order they run:
+
+- `resolve.legalize`: an operand that must be in the place of an input
+  (`C_REUSE`) becomes a copy into the defined register before the
+  instruction and the two-address form.
+- `live.mlx`: every block's label and every instruction is a position
+  pair (2k: what is read, early definitions, temporaries; 2k + 1: what
+  is written). Live-in and live-out by the backward dataflow over the
+  registers that live across a block's end; a function whose sets would
+  be over 64 MiB is refused.
+- `intervals.mlx`: per virtual register an interval of ranges (with
+  holes) and its uses (must be a register, is a definition, is tied to
+  its place through the instruction). A register with a fixed operand
+  has that register for its whole life; these, the clobbers and the
+  physical operands are the fixed ranges of the registers. A register
+  whose one definition reads no register and writes no flag is made
+  anew where it is needed instead of kept in a slot.
+- `scan.mlx`: the intervals in the order of their starts. A register
+  free for the whole interval (the wished one first: the place of a
+  move's other side, the place before a split), else the one free
+  longest with the rest split off, else the register whose holder is
+  used last, the holder split and sent to its slot; when every holder
+  is used sooner the interval itself waits in its slot up to its next
+  use that needs a register. Round a call the registers the call
+  destroys are fixed ranges, so a value that lives over it gets a
+  register the callee keeps, or is split before the call and comes back
+  at its next use. A value that waits in its slot and is next used in a
+  loop comes back before the loop when a register is free from there to
+  the use. Every definition of a register that has a slot is stored
+  right behind it, so going to the slot costs nothing anywhere.
+- `slots.mlx`: registers whose extents in slots do not meet share an
+  eight-byte slot.
+- `resolve.rewrite`: the operands' places, the moves where two pieces of
+  one register meet in a block and on the edges (at the end of a block
+  with one way out, before its branch, or at the start of a block with
+  one way in), each group of moves as a parallel copy through a scratch
+  slot (`pcopy.mlx`), the stores, and the instruction stream written
+  anew. Moves are marked `MI_ALLOCATOR_MOVE`, a definition repeated
+  `MI_REMAT`, a move of a register to itself `MI_DEAD`.
+
+A function the scan cannot do (a fixed register asked for while it is
+held, an edge with nowhere to put moves, its work limit) goes to
+`ra/simple.mlx` whole, counted by reason in `MLX_FX_STATS`.
+
+`ra/check.mlx` (`MLX_FX_CHECK=1`) does not look at how the allocation
+was made: it follows, block by block to a fixpoint, which virtual
+register every register and slot holds, and refuses a read whose place
+does not hold its register, a constraint, class or reserved register
+not kept, two memory operands, a callee-saved register not reported,
+and an allocator move or repeated definition that is not one. A refused
+allocation stops the compiler with the instruction and the operand.
+
+`mlx-fx random-mir SEED COUNT [SIZE] [show]` makes random machine
+functions (`ra/random.mlx`: loops, branches, calls with clobbers, fixed,
+tied, early and temporary operands, both classes, reserved registers on
+odd seeds), allocates and checks each, runs the function before and
+after the allocation on random paths and compares every value read
+(the simulation of both worlds), and then makes wrong allocations on
+purpose: the checker must refuse every one the simulation finds wrong.
+
+Save points (the prologue only on the paths that need it) are not
+built: `ra/savepoints.mlx`, `Result.savePoint` is always none.
 
 ## Not built yet
 
@@ -176,6 +247,6 @@ Files with their signatures and no body: `alias.mlx`, `sroa.mlx`,
 `summary.mlx`, `passes/simplify.mlx`, `gvn.mlx`, `sccp.mlx`, `dse.mlx`,
 `loops.mlx`, `inline.mlx`, `ifconv.mlx`, `switches.mlx`, `narrow.mlx`,
 `ivopts.mlx`, `addrfold.mlx`; `x86/select.mlx`, `layout.mlx`,
-`frame.mlx`, `enc.mlx`, `emit.mlx`, `peephole.mlx`; everything under
-`ra/`. `mir.mlx`, `x86/regs.mlx` and `x86/insts.mlx` hold the machine
+`frame.mlx`, `enc.mlx`, `emit.mlx`, `peephole.mlx`; `ra/simple.mlx`
+and `ra/savepoints.mlx`. `mir.mlx`, `x86/regs.mlx` and `x86/insts.mlx` hold the machine
 IR's data and the instruction table those will share.
