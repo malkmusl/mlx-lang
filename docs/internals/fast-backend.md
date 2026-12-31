@@ -34,7 +34,9 @@ tested on whole programs from the first day.
   nothing is written back. The compiler's own code is the old back end's.
 
 A function is refused, and counted by reason, when it holds what the
-importer does not model: an asm block, an instruction only mlx4 makes,
+importer does not model: an asm block (but one instruction without
+operands, `int3`, `pause`, a fence, is an opaque text, and
+`__builtin_trap()` a trap), an instruction only mlx4 makes,
 checked arithmetic, an allocation of an arena or region, a tuple that is
 no struct result, parameters beyond the registers, a call that is not of
 the C convention, or more nodes than `MLX_FX_MAX_NODES`.
@@ -150,6 +152,9 @@ Built:
 - `passes/copies.mlx`: a call of `memcpy` with a known size up to 64
   bytes, or of `memset` with zeros, becomes the operation, which the
   passes over objects take apart.
+  A call of `fmin`, `fmax`, `fabs` or an `f` form of them is an
+  operation too (`fmin.1`: of a number and a NaN the number; three
+  instructions, `ucomiss b, b; jp; minss a, b`).
 - `passes/narrow.mlx`: extensions and masks that change only bits no
   reader can tell (known bits first, then the mask of read bits of
   every value). No 32-bit forms yet: the interpreter and the exporter
@@ -369,7 +374,8 @@ meaning of it stands beside the name. `vsplat`, `vextract`, `vinsert`
 and `vconst` move lanes; a `v128` load may read 4 or 8 bytes (zeros
 above them), a store writes all sixteen. `fmin` and `fmax` are `a < b ? a
 : b` and `a > b ? a : b`, the second operand for a NaN and for two
-zeros, as minss and maxss have it. Everything is plain x86-64.
+zeros, as minss and maxss have it (`fmin.1`, `fmax.1`: C's, the first
+operand when the second is a NaN). Everything is plain x86-64.
 
 - **The client's vectors.** mlx-cc writes its vector types and the SSE
   intrinsics as fixed instruction bytes over addresses. `vasm.mlx` reads
