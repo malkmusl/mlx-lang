@@ -3,8 +3,10 @@
 # and written one by one, in loops and in branches, structs of four
 # floats, values taken apart into words and put together again, over
 # calls, operations that change nothing, neighbours in memory over an
-# address with several varying parts. Every function gets a few operations and habits of its own; it
-# prints a sum of all bytes it leaves. (tools/check_fx_random.sh)
+# address with several varying parts, rows of scalars whose sources and
+# target may be the same bytes of one buffer. Every function gets a few
+# operations and habits of its own; it prints a sum of all bytes it
+# leaves. (tools/check_fx_random.sh)
 import random, sys
 R = random.Random(int(sys.argv[1]))
 print('''#include <emmintrin.h>
@@ -203,6 +205,43 @@ def arms(f, at):
         print('      }')
     if R.random() < 0.15: print('      if (%s & 4) %s = %s;' % (R.choice(f.k), names[0], names[3]))
     print('      %s *d = (%s *)(q + %d); %s }' % (ty, ty, at * 16, ' '.join('d[%d] = %s;' % (j, n) for j, n in enumerate(names))))
+def rows(name):
+    # Rows of scalars read and written in one buffer whose places are only
+    # known at run time: source and target may be the same bytes, lie over
+    # each other or beside each other, by a loop or lane by lane.
+    el, size = R.choice([('unsigned char', 1), ('unsigned char', 1), ('unsigned short', 2), ('unsigned', 4), ('unsigned', 4), ('int', 4), ('float', 4), ('unsigned long long', 8), ('double', 8)])
+    n = R.choice([16 // size, 16 // size, 8 // size or 1, 32 // size, 16 // size + 1])
+    real = el in ('float', 'double')
+    base = lambda: 'q + %s * %d + %d' % (R.choice(['i', 'k', '(i & 3)', '(k & 1)', '0']), size, 64 + R.randrange(0, 5) * size)
+    print('NOINLINE void %s(const unsigned char *p, unsigned char *q, int i, int k) {' % name)
+    if real: print('    for (int j = 0; j < 40; j++) { %s e = (%s)((int)p[j] - 100); memcpy(q + 64 + j * %d, &e, %d); }' % (el, el, size, size))
+    else: print('    memcpy(q + 64, p, 160);')
+    print('    int m = i * 3 + k; (void)m;')
+    d = base()
+    print('    %s *d = (%s *)(%s);' % (el, el, d))
+    for s in ('s', 't'):
+        print('    const %s *%s = (const %s *)(%s);' % (el, s, el, d + ' + %d' % (R.randrange(-2, 6) * size) if R.random() < 0.4 else base()))
+    ops = ['%s + %s', '%s - %s', '%s * %s'] + ([] if real else ['%s & %s', '%s | %s', '%s ^ %s', '%s + (%s >> 1)', '(%s >> 2) + %s', '(%s & 15) + (%s & 240)'])
+    ops += ['(%s < %s ? s[AT] : t[AT])', '(%s > %s ? s[AT] : t[AT])'] if real or size < 8 else []
+    one, two = R.choice(ops), R.choice(ops)
+    k1, k2 = R.choice(['3', 'k', 'm', 'i']), R.choice([0, 0, 0, 1, 2])
+    def value(j, swap):
+        a, b = ('t', 's') if swap else ('s', 't')
+        x = one % ('%s[%s]' % (a, j), '%s[%s]' % (b, j) if k2 < 2 else '(%s)%s' % (el, k1))
+        if k2 == 1: x = two % ('(%s)(%s)' % (el, x), 'd[%s]' % j)
+        return '(%s)(%s)' % (el, x.replace('AT', j))
+    if R.random() < 0.6:
+        step = R.choice([1, 1, 1, -1])
+        print('    for (int j = %s; %s; j%s) d[j] = %s;' % (('0', 'j < %d' % n, '++') if step == 1 else ('%d' % (n - 1), 'j >= 0', '--'), ) if False else '    for (int j = %s; %s; j%s) d[j] = %s;' % (*(('0', 'j < %d' % n, '++') if step == 1 else ('%d' % (n - 1), 'j >= 0', '--')), value('j', False)))
+    elif R.random() < 0.5:
+        # All read before the first is written.
+        for j in range(n): print('    %s e%d = %s;' % (el, j, value('%d' % j, False)))
+        for j in R.sample(range(n), n) if R.random() < 0.3 else range(n): print('    d[%d] = e%d;' % (j, j))
+    else:
+        for j in range(n): print('    d[%d] = %s;' % (j, value('%d' % (j if R.random() < 0.96 else R.randrange(n)), R.random() < 0.05)))
+    print('}')
+ranges = 12
+for index in range(ranges): rows('r%d' % index)
 functions = 24
 for index in range(functions):
     f = F('f%d' % index)
@@ -229,4 +268,7 @@ print('    for (int i = 0; i < 512; i++) { s = s * 1103515245u + 12345u; in[i] =
 for index in range(functions):
     print('    for (int i = 0; i < 6; i++) { memset(out, 0, 64); for (int j = 0; j < 8; j++) { int v = (i * j + s + j) & 255; float w = (float)v; memcpy(out + 256 + j * 4, &w, 4); memcpy(out + 320 + j * 4, &v, 4); } f%d(in + i * 48, out, i * 3, i + 1); add(out, 64); }' % index)
     print('    printf("f%d %%016llx\\n", sum);' % index)
+for index in range(ranges):
+    print('    for (int i = 0; i < 6; i++) { memset(out, 0, 512); r%d(in + i * 48, out, i * 3 %% 7, i + 1); add(out + 64, 320); }' % index)
+    print('    printf("r%d %%016llx\\n", sum);' % index)
 print('    return 0;\n}')
