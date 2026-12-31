@@ -99,8 +99,35 @@ pub fn compareBits(k: *const Facts, id: u32, unsigned: *bool) -> u32 {
     return 64
 }
 
+// The least width of 8, 16 or 32 bits whose compare says what the icmp
+// says (0: more), when compareBits has said how: values extended by zeros
+// from there are compared without signs then; extended by the sign, their
+// low bits have the order of the whole, with signs and without.
+pub fn compareLeast(k: *const Facts, id: u32) -> u32 {
+    const n = &k.*.f.*.nodes[id]
+    const by_zero = larger(zeroOf(k, n.*.a), zeroOf(k, n.*.b))
+    const by_sign = larger(signOf(k, n.*.a), signOf(k, n.*.b))
+    const least = smaller(by_zero, by_sign)
+    if least <= 8 { return 8 }
+    if least <= 16 { return 16 }
+    return if least <= 32 { 32 } else { 0 }
+}
+
 // How many bits a test of a value against 0 reads.
 pub fn testBits(k: *const Facts, value: u32) -> u32 { return if zeroOf(k, value) <= 32 || signOf(k, value) <= 32 { 32 } else { 64 } }
+
+// The same where only `is it 0` is asked: of a call's narrow result (a
+// bool) no more bits than the callee has made.
+pub fn emptyBits(k: *const Facts, value: u32) -> u32 {
+    const f = k.*.f
+    var id = ir.resolve(f, value)
+    while extensionBits(f.*.nodes[id].op) != 0 { id = ir.resolve(f, f.*.nodes[id].a) }
+    if f.*.nodes[id].op == ops.CALL {
+        const bits = @intCast(u32, f.*.calls[f.*.nodes[id].aux].retBits)
+        if (bits == 8 || bits == 16) && (zeroOf(k, value) <= bits || signOf(k, value) <= bits) { return bits }
+    }
+    return testBits(k, value)
+}
 
 // Whether the arithmetic node is done by a 32-bit instruction: nobody
 // reads above, or what is above is zero and its operands' lower halves
@@ -175,6 +202,82 @@ fn leaves(k: *const Facts, id: u32, wanted: u32) -> bool {
 
 // --- what a value's bits are ---
 
+// q = x * k >> s: x (looked at through a shift to the right, which counts
+// with s), k and s; false: q is not that.
+fn scaled(f: *ir.Func, q: u32, x: *u32, k: *u64, s: *u32) -> bool {
+    const n = &f.*.nodes[ir.resolve(f, q)]
+    if n.*.op != ops.SHR || !isConst(f, n.*.b) || constOf(f, n.*.b) > 63 { return false }
+    const product = &f.*.nodes[ir.resolve(f, n.*.a)]
+    if product.*.op != ops.MUL || !isConst(f, product.*.b) { return false }
+    x.* = ir.resolve(f, product.*.a)
+    k.* = constOf(f, product.*.b)
+    s.* = @intCast(u32, constOf(f, n.*.b))
+    return true
+}
+
+// x - (x / c) * c, where a multiplication and a shift stand for the
+// division (the scalar passes write it so): how many bits it has. It is
+// x or less when the number q in the quotient's place is x / c or less,
+// which is asked of the constants alone, for all x < 2^zero:
+//     q = x' * k >> s, x' = x >> t:    q * c <= x * (k * c / 2^(s + t)),
+// and k * c is 2^(s + t) or so little more that the product stays below
+// x + 1 (where 2^t divides c, the same is asked of x' and c / 2^t, which
+// is less strict). The long form, q = (p + (x - p >> 1)) >> u with
+// p = x * k >> 32, is x * (k + 2^32) >> (33 + u).
+fn remainder(k: *const Facts, id: u32) -> u32 {
+    const f = k.*.f
+    const n = &f.*.nodes[id]
+    const x = ir.resolve(f, n.*.a)
+    const has = @intCast(u32, k.*.zero[x])
+    if has > 32 { return 64 }
+    var q = ir.resolve(f, n.*.b)
+    var c: u64 = 1
+    if f.*.nodes[q].op == ops.MUL && isConst(f, f.*.nodes[q].b) {
+        c = constOf(f, f.*.nodes[q].b)
+        q = ir.resolve(f, f.*.nodes[q].a)
+    }
+    if c == 0 || c >> 32 != 0 { return 64 }
+    var from: u32 = NONE32
+    var by: u64 = 0
+    var shift: u32 = 0
+    var room = has
+    if !scaled(f, q, &from, &by, &shift) {
+        // The long form.
+        const outer = &f.*.nodes[q]
+        if outer.*.op != ops.SHR || !isConst(f, outer.*.b) || constOf(f, outer.*.b) > 29 { return 64 }
+        const sum = &f.*.nodes[ir.resolve(f, outer.*.a)]
+        if sum.*.op != ops.ADD { return 64 }
+        const p = ir.resolve(f, sum.*.a)
+        const half = &f.*.nodes[ir.resolve(f, sum.*.b)]
+        if half.*.op != ops.SHR || !isConst(f, half.*.b) || constOf(f, half.*.b) != 1 { return 64 }
+        const rest = &f.*.nodes[ir.resolve(f, half.*.a)]
+        if rest.*.op != ops.SUB || ir.resolve(f, rest.*.a) != x || ir.resolve(f, rest.*.b) != p { return 64 }
+        if !scaled(f, p, &from, &by, &shift) || from != x || shift != 32 || by >> 32 != 0 { return 64 }
+        by += 1 << 32
+        shift = 33 + @intCast(u32, constOf(f, outer.*.b))
+    } else {
+        // (The product is not cut off.)
+        if @intCast(u32, k.*.zero[from]) + bitLength(by) > 64 { return 64 }
+        if from != x {
+            const less = &f.*.nodes[from]
+            if less.*.op != ops.SHR || !isConst(f, less.*.b) || constOf(f, less.*.b) > 31 || ir.resolve(f, less.*.a) != x { return 64 }
+            const down = @intCast(u32, constOf(f, less.*.b))
+            if down <= has && (c >> @intCast(u6, down)) << @intCast(u6, down) == c {
+                c = c >> @intCast(u6, down)
+                room = has - down
+            } else {
+                shift += down
+            }
+        }
+    }
+    if shift > 63 || bitLength(by) + bitLength(c) > 64 { return 64 }
+    const one: u64 = 1
+    const whole = one << @intCast(u6, shift)
+    const product = by * c
+    if product > whole && (bitLength(product - whole) + room > 63 || (product - whole) << @intCast(u6, room) > whole) { return 64 }
+    return has
+}
+
 fn know(k: *Facts, id: u32, zero_out: *u32, sign_out: *u32) -> void {
     const f = k.*.f
     const n = &f.*.nodes[id]
@@ -242,6 +345,7 @@ fn know(k: *Facts, id: u32, zero_out: *u32, sign_out: *u32) -> void {
                 s = larger(sa, sb) + 1
             } else if op == ops.SUB {
                 s = if za < 64 && zb < 64 { larger(za, zb) + 1 } else { larger(sa, sb) + 1 }
+                z = remainder(k, id)
             } else if op == ops.MUL {
                 z = za + zb
                 s = sa + sb
@@ -357,13 +461,17 @@ fn spread(k: *Facts, id: u32) -> bool {
         const three = want(k, n.*.c, whole)
         return one || two || three
     }
-    if op == ops.BRIF || op == ops.SWITCH { return want(k, n.*.a, testBits(k, n.*.a)) }
+    if op == ops.BRIF { return want(k, n.*.a, emptyBits(k, n.*.a)) }
+    if op == ops.SWITCH { return want(k, n.*.a, testBits(k, n.*.a)) }
     // (A result narrower than 32 bits is right in all 32, as other
     // compilers' callers expect it.)
     if op == ops.RET && f.*.ret1 == 0 && n.*.b == NONE32 && n.*.a != NONE32 { return want(k, n.*.a, returned(f)) }
     if op == ops.ICMP {
         var unsigned = false
         const bits = compareBits(k, id, &unsigned)
+        if n.*.flags == ops.P_EQ || n.*.flags == ops.P_NE {
+            if isConst(f, n.*.b) && constOf(f, n.*.b) == 0 { return want(k, n.*.a, smaller(bits, emptyBits(k, n.*.a))) }
+        }
         const one = want(k, n.*.a, bits)
         const two = want(k, n.*.b, bits)
         return one || two
@@ -382,7 +490,7 @@ fn spread(k: *Facts, id: u32) -> bool {
         return changed
     }
     if op == ops.SELECT {
-        const one = want(k, n.*.a, testBits(k, n.*.a))
+        const one = want(k, n.*.a, emptyBits(k, n.*.a))
         const two = want(k, n.*.b, wanted)
         const three = want(k, n.*.c, wanted)
         return one || two || three
@@ -465,6 +573,8 @@ fn holds(k: *Facts, id: u32, alias_out: *bool) -> bool {
         const m = &f.*.mems[n.*.aux]
         return m.*.bytes < 8 && (m.*.flags & ir.M_SIGNED == 0 || wanted <= 32)
     }
+    // (The old value of an atomic change is extended as a load's is.)
+    if op == ops.ARMW { return f.*.mems[n.*.aux].bytes < 8 && (f.*.mems[n.*.aux].flags & ir.M_SIGNED == 0 || wanted <= 32) }
     if op == ops.ADD || op == ops.SUB || op == ops.MUL || op == ops.AND || op == ops.OR || op == ops.XOR || op == ops.NEG || op == ops.NOT { return narrow(k, id) }
     if op == ops.SHL || op == ops.SHR || op == ops.SAR {
         var reads: u32 = 64

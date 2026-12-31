@@ -80,6 +80,66 @@ b1:
 b2:
   ret v5
 }
+func @copied sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 0
+  br b1
+b1:
+  v3: i64 = phi [b0: v2] [b1: v5]
+  v8: i64 = load.4 v0 + v3*4 + 0 !w
+  store.4 v0 + v3*4 + 64, v8 !w
+  v4: i64 = const 1
+  v5: i64 = add v3, v4
+  v6: i64 = const 9
+  v7: i64 = icmp.lt v5, v6
+  brif v7, b1, b2
+b2:
+  ret v5
+}
+func @object sysv (int, int) -> (int) {
+  obj o0 68 align 4 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 0
+  v20: i64 = oaddr o0 + 0
+  br b1
+b1:
+  v3: i64 = phi [b0: v2] [b1: v5]
+  v8: i64 = load.4 v0 + v3*4 + 0 !w
+  store.4 v20 + v3*4 + 0, v8 !w
+  v4: i64 = const 1
+  v5: i64 = add v3, v4
+  v6: i64 = const 9
+  v7: i64 = icmp.lt v5, v6
+  brif v7, b1, b2
+b2:
+  v21: i64 = load.4 v20 + 32 !w
+  ret v21
+}
+func @object_long sysv (int, int) -> (int) {
+  obj o0 68 align 4 words 0
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 0
+  v20: i64 = oaddr o0 + 0
+  br b1
+b1:
+  v3: i64 = phi [b0: v2] [b1: v5]
+  v8: i64 = load.4 v0 + v3*4 + 0 !w
+  store.4 v20 + v3*4 + 0, v8 !w
+  v4: i64 = const 1
+  v5: i64 = add v3, v4
+  v6: i64 = const 17
+  v7: i64 = icmp.lt v5, v6
+  brif v7, b1, b2
+b2:
+  v21: i64 = load.4 v20 + 32 !w
+  ret v21
+}
 func @unknown sysv (int, int) -> (int) {
 b0: ; entry
   v0: i64 = param int 0

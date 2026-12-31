@@ -4,8 +4,10 @@
 # compiler/cc/tests/machineforms.c: a load read in place, a change made in
 # memory, a compare with memory and a way without a frame where they must
 # be, and none where a store, a call, a second reader or `volatile` is in
-# the way. (check_fx.sh runs the program itself.) What is looked at is the
-# compiler's own text of the finished code (MLX_FX_DUMP=NAME:code).
+# the way; and on those of machineatomics.c: an atomic change without the
+# old value where nobody wants it. (check_fx.sh runs the programs.) What is
+# looked at is the compiler's own text of the finished code
+# (MLX_FX_DUMP=NAME:code).
 #
 #   tools/check_fx_select.sh [MLX_CC]
 set -euo pipefail
@@ -14,11 +16,15 @@ cd "$repo_root"
 work=$(mktemp -d /tmp/mlx-fx-select.XXXXXX)
 trap 'rm -rf -- "${work:?}"' EXIT
 cc=${1:-mlx-out/bin/mlx-cc}
-source=compiler/cc/tests/machineforms.c
 fail() { echo "FAIL $1" >&2; exit 1; }
 
 export MLX_FX=2 MLX_FX_BACKEND=x86 MLX_FX_CHECK=1
-MLX_FX_DUMP=m_:code "$cc" -O2 -c -o "$work/forms.o" "$source" > "$work/forms.code" 2>&1 || fail "$source does not compile: $(head -3 "$work/forms.code")"
+for name in machineforms machineatomics; do
+    source=compiler/cc/tests/$name.c
+    MLX_FX_DUMP=m_:code MLX_FX_STATS=1 "$cc" -O2 -c -o "$work/$name.o" "$source" > "$work/$name.code" 2>&1 || fail "$source does not compile: $(head -3 "$work/$name.code")"
+    ! grep "not selected" "$work/$name.code" || fail "$source: selection left a function to the old back end"
+    grep -v '^fx: ' "$work/$name.code" >> "$work/forms.code"
+done
 # The function's instructions that are written, without their numbers.
 code() { awk -v f="; code of $1" '$0 == f { on = 1; next } /^; / { on = 0 } on && !/^b/ && $2 !~ /~/ { $1 = ""; print substr($0, 2) }' "$work/forms.code"; }
 # Those that read or write memory (lea does not).
@@ -31,12 +37,29 @@ count() { # NAME N: so many touch memory, the first a plain load
     [[ $(memory "$1" | head -1) =~ ^mov ]] || fail "$1: its first access is no load of its own: $(memory "$1" | head -1)"
 }
 
+has() { code "$1" | grep -q -E "$2" || fail "$1: no $2: $(code "$1" | tr '\n' ';')"; }
+hasnot() { ! code "$1" | grep -q -E "$2" || fail "$1: has $2: $(code "$1" | tr '\n' ';')"; }
+
 only m_add_memory add
 only m_sub_memory sub
 only m_compare_immediate cmp
 only m_compare_byte cmp
 only m_compare_signed_byte cmp
 only m_test_bit test
+for name in m_rest_of_ten m_rest_of_three m_rest_of_seven m_rest_of_ninety; do has "$name" '^udivrem\.4 '; done
+for name in m_rest_wrong_factor m_rest_wrong_divisor; do has "$name" '^udivrem\.8 '; done
+echo "ok   what a division by a constant leaves is small, and nothing is said of it when the factor is not the constant's"
+hasnot m_condition_twice '^(setcc|movzx|test)'
+hasnot m_pass_on '^mov\.8 [^,]*@rdi, [^,]*@rbx'
+echo "ok   a condition used twice is asked for in the flags; a parameter is passed on where it is"
+for name in m_bytes_differ m_bytes_below m_levels_below m_same_text; do
+    count "$name" 2
+    has "$name" '^cmp\.1 '
+done
+has m_halves_above '^cmp\.2 '
+hasnot m_byte_and_level '^cmp\.1 '
+hasnot m_byte_and_word '^cmp\.1 '
+echo "ok   two bytes, or two of 2, extended alike are compared as they are; a byte with a level or an int is not"
 only m_multiply_memory muls
 only m_widen_memory movsx
 echo "ok   a load is read by its reader: add, sub, cmp of 4 bytes and of one, a test of one bit, muls, movsx"
@@ -60,8 +83,6 @@ count m_update_between 3
 count m_update_other 2
 [[ $(memory m_update_used | wc -l) -le 2 ]] || fail "m_update_used: more than a load and a store"
 echo "ok   it is a load and a store where another store is between and where the place is another one"
-has() { code "$1" | grep -q -E "$2" || fail "$1: no $2: $(code "$1" | tr '\n' ';')"; }
-hasnot() { ! code "$1" | grep -q -E "$2" || fail "$1: has $2: $(code "$1" | tr '\n' ';')"; }
 for name in m_equal_branch m_unequal_branch; do
     has "$name" '^jcc\.8/1[67] '
     hasnot "$name" '^(setcc|movzx|test)'
@@ -96,6 +117,8 @@ has m_point_store '^pairs'
 hasnot m_point_store '^(movq|shl|or)'
 hasnot m_point_wide '^pairs'
 echo "ok   two floats in one register are taken apart and put together there, not by way of an integer"
+hasnot m_float_calls '^movs\.8 [^,]*@xmm[^,]*, [^,]*@xmm'
+echo "ok   a call's result that is kept in memory is stored from the register it is made in"
 only m_equal_memory ucomis
 echo "ok   the float in memory is compared in place, whichever side it is"
 has m_low_byte '^test\.1 '
@@ -122,4 +145,45 @@ echo "ok   an object's address is made where it is wanted, and of two factors th
 [[ $(code m_no_pointer | grep -E '^(call|ret)' | head -1) == ret.* ]] || fail "m_no_pointer: no pointer is taken for the usual way: $(code m_no_pointer | tr '\n' ';')"
 [[ $(code m_search | grep -E '^(call|ret)' | head -1) == ret.* ]] || fail "m_search: leaving the loop early is taken for the usual way: $(code m_search | tr '\n' ';')"
 echo "ok   the usual way is fallen into: an if's body in its place, one that calls, a missing pointer and a loop's early way out behind the rest"
+only m_flag test
+only m_flag_high test
+has m_flag '^test\.1 '
+has m_flag_register '^bt\.8 '
+for name in m_flag m_flag_high m_flag_register m_flag_level; do hasnot "$name" '^(shr|sar|and)'; done
+count m_flag_store 2
+echo "ok   a flag is asked where it is, not shifted down first"
+for f in bool byte char word short; do
+    code m_asks_$f | grep -Eq '^test\.[12] ' && ! code m_asks_$f | grep -A1 '^call' | grep -Eq '^(movzx|movsx|test\.[48])' || fail "m_asks_$f: a narrow result is extended to be asked: $(code m_asks_$f | tr '\n' ';')"
+done
+echo "ok   whether a call's narrow result is 0"
+# (`return 0` twice: with the frame and without it.)
+for name in m_not_below m_not_same; do
+    [[ $(code $name | grep -c '^setcc') == 1 ]] && ! code $name | grep -q '^test' || fail "$name: not one condition that reaches the return: $(code $name | tr '\n' ';')"
+done
+[[ $(code m_same_ends | grep -c '^ret') == 4 && $(code m_same_ends | grep -c '^movi64.*, #1, #0') == 1 ]] || fail "m_same_ends: not four ways out: $(code m_same_ends | tr '\n' ';')"
+echo "ok   the same end is there once"
+# Atomic changes.
+only m_ref locked
+only m_unref locked
+for name in m_add_register m_set m_clear m_turn m_add_far m_add_128 m_element; do only "$name" locked; done
+has m_add_128 '^locked\.4/5 '
+hasnot m_ref '^mov_?imm'
+for name in m_deref m_deref_new m_deref_plain m_deref_kept m_choose; do
+    only "$name" locked
+    hasnot "$name" '^(cmp|test|xadd)'
+done
+[[ $(code m_ref_unref | grep -c '^locked') == 2 ]] || fail "m_ref_unref: not two locked changes: $(code m_ref_unref | tr '\n' ';')"
+hasnot m_ref_unref '^(cmp|test|xadd)'
+echo "ok   an atomic change is lock add, or, and, xor where nobody wants the old value, and its flags say whether anything is left"
+for name in m_deref_register m_other_constant m_old_zero m_below m_asked_twice m_store_after m_load_after m_divide_after m_later m_old m_old_widened m_in_loop; do
+    hasnot "$name" '^locked'
+    has "$name" '^xadd'
+done
+only m_wraps locked
+[[ $(memory m_load_before | head -1) == mov* ]] || fail "m_load_before: the load went behind the change: $(memory m_load_before | tr '\n' ';')"
+only m_exchange xchg
+for name in m_old m_old_widened m_exchange; do hasnot "$name" '^(movzx|mov\.4)'; done
+echo "ok   the old value is asked for when something else is asked of it, or something stands between; its upper half is clear"
+hasnot m_long_mask '^(shl|shr)'
+echo "ok   a value that is read as far as a long mask goes is no reason to refuse the function"
 echo "check_fx_select: all passed"

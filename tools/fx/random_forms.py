@@ -5,15 +5,16 @@ not agree: a word read whole here and by its low half, half-word or byte
 there, and its narrowed copy used as a word again; a sum of a pointer and a
 load that several addresses read, in a loop and out of it; a change in
 memory through a cast to another width; stores of constants side by side;
-tests and compares of what is in memory, of masks, of what an operation just
-made. Each function's result and the memory it leaves go into one hash,
+tests and compares of what is in memory, of masks, of bits shifted down, of
+what an operation just made; atomic changes, whose old value is read, asked
+for one value or left; loops left in the middle. Each function's result and the memory it leaves go into one hash,
 printed (compile the reference with -fwrapv -fno-strict-aliasing)."""
 import random, sys
 
 INTS = [("signed char", 1), ("unsigned char", 1), ("short", 2), ("unsigned short", 2), ("int", 4), ("unsigned", 4),
         ("long", 8), ("unsigned long", 8)]
 CONSTANTS = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 31, 32, 63, 100, 127, 128, 129, 200, 255, 256, 1000, 4096, 32767, 32768, 65535, 65536,
-             0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x100000000, 0x123456789]
+             0x7FFFFFFF, 0x80000000, 0xFFFFFFFF, 0x100000000, 0x123456789, 0x8000000000, 0xFFFFFFFFFF, 0x3C3C3C3C3C3C]
 
 
 class Gen:
@@ -71,8 +72,23 @@ class Gen:
         if k < 0.93: return f"(-{self.word(depth - 1)})"
         return f"({self.word(depth - 1)} {r.choice(['+', '+', '-', '^', '&', '|', '*'])} {self.word(depth - 1)})"
 
+    def atomic(self, value=True):
+        """An atomic change of a place that lies as its type wants it, and what it changes by."""
+        r = self.r
+        t, size = r.choice(INTS)
+        by = r.choice([1, 1, 2, 3, 128, 255, 0x80000000, 0x100000001]) if r.random() < 0.7 else None
+        ops = ["fetch_add", "fetch_sub", "fetch_add", "fetch_sub", "sub_fetch", "add_fetch", "fetch_or", "fetch_and", "fetch_xor", "fetch_nand", "exchange_n"]
+        op = r.choice(ops)
+        text = f"__atomic_{op}(({t} *)((unsigned long){self.place(size)} & -{size}ul), ({t}){f'{by}ul' if by else self.word(1)}, 5)"
+        return text, t, by
+
     def condition(self, changes=True):
         r = self.r
+        if changes and r.random() < 0.12:
+            text, t, by = self.atomic()
+            return f"{text} {r.choice(['==', '!=', '=='])} ({t}){r.choice([by or 1, by or 0, -(by or 1), 0, 1])}"
+        if r.random() < 0.12:
+            return f"({r.choice([self.load(), self.word(1), self.narrowed(self.word(1))])} >> {r.choice([1, 3, 5, 6, 7, 15, 28, 31])}) & {r.choice([1, 1, 1, 3, 4, 0x70, 0xFFF, 0xF00000000])}"
         k = r.random() * (1 if changes else 0.84)
         t = r.choice(INTS)[0]
         if k < 0.25: return f"({t}){self.word(1)} {r.choice(['<', '<=', '>', '>=', '==', '!='])} ({t}){self.constant()}"
@@ -120,6 +136,9 @@ class Gen:
             t, size = r.choice(INTS)
             return [f"{pad}*({t} *){self.place(size)} = ({t}){r.choice([self.word(), self.condition(False) if r.random() < 0.5 else self.word()])};"]
         if k < 0.78: return [f"{pad}sum = sum * 3 + {self.word()};"]
+        if k < 0.80:
+            text, t, by = self.atomic()
+            return [f"{pad}{r.choice(['', '', 'sum = sum * 3 + (unsigned long)'])}{text};"]
         if k < 0.83: return [f"{pad}sum += ({self.condition()}) ? {self.word(1)} : {self.word(1)};"]
         if k < 0.86: return [f"{pad}sum ^= leave({self.pointer()}, {self.word(1)});"]
         if depth == 0: return [f"{pad}sum += {self.word(1)};"]
@@ -134,6 +153,15 @@ class Gen:
             return out + [f"{pad}}}"]
         i = f"i{self.count}"
         self.count += 1
+        if r.random() < 0.35:
+            # (Left in the middle.)
+            out = [f"{pad}for (unsigned long {i} = 0;;) {{"]
+            self.words.append(i)
+            for _ in range(r.randrange(1, 3)): out += self.statement(depth - 1, inner)
+            out.append(f"{inner}if (++{i} == {r.choice([2, 3, 5, 8])}{r.choice(['', ' || (' + self.condition() + ')'])}) break;")
+            for _ in range(r.randrange(1, 3)): out += self.statement(depth - 1, inner)
+            self.words.remove(i)
+            return out + [f"{pad}}}"]
         out = [f"{pad}for (unsigned long {i} = 0; {i} < {r.choice([2, 3, 5, 8])}; {i}++) {{"]
         self.words.append(i)
         for _ in range(r.randrange(1, 4)): out += self.statement(depth - 1, inner)
