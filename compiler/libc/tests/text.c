@@ -16,7 +16,8 @@
 //   - sscanf with any patterns on texts of numbers and half numbers;
 //   - gmtime_r: a time of each day of 4000 years, any time, the first and
 //     the last there are;
-//   - streams: any calls that write (and read between), every buffering.
+//   - streams: any calls that write (and read between), every buffering, and
+//     streams in memory.
 //
 //   text LIBMLXC [COUNT] [SEED]     (COUNT values a kind, 100000 as a rule)
 //
@@ -51,6 +52,7 @@ static long (*o_strtol)(const char *, char **, int);
 static unsigned long (*o_strtoul)(const char *, char **, int);
 static int (*o_atoi)(const char *);
 static int (*o_snprintf)(char *, size_t, const char *, ...);
+static void (*o_free)(void *);
 static int *(*o_errno)(void);
 static int (*o_vsnprintf)(char *, size_t, const char *, va_list);
 static int (*o_sscanf)(const char *, const char *, ...);
@@ -316,6 +318,38 @@ static void stream(struct streams *a, struct streams *b, const char *pathA, cons
     if (u != w || h != i || memcmp(x, y, h > 0 ? h : 0)) { snprintf(p, 60, "%ld, %ld bytes", u, h); snprintf(q, 60, "%ld, %ld bytes", w, i); bad("a closed stream's file", what, p, q); }
     close(fd); close(gd);
 }
+// The streams in memory (open_memstream): the same calls on both, the text and
+// its size after each flush and at the close. (No seek past the end: there
+// glibc's size is the position, POSIX's the smaller of the two, as here.)
+struct memory { FILE *(*open)(char **, size_t *); int (*close)(FILE *), (*flush)(FILE *), (*put)(int, FILE *), (*puts)(const char *, FILE *), (*print)(FILE *, const char *, ...), (*seek)(FILE *, long, int); size_t (*write)(const void *, size_t, size_t, FILE *); long (*tell)(FILE *); };
+static struct memory memoryOf(void *l) {
+    struct memory m; m.open = dlsym(l, "open_memstream"); m.close = dlsym(l, "fclose"); m.flush = dlsym(l, "fflush"); m.put = dlsym(l, "fputc"); m.puts = dlsym(l, "fputs"); m.print = dlsym(l, "fprintf"); m.seek = dlsym(l, "fseek"); m.write = dlsym(l, "fwrite"); m.tell = dlsym(l, "ftell");
+    return m;
+}
+static void memories(void *l, long count) {
+    struct memory a = memoryOf(l), b = memoryOf(RTLD_DEFAULT); static char text[9001]; char p[60], q[60];
+    for (int i = 0; i < 9000; i++) text[i] = 'a' + i % 26;
+    for (long i = 0; i < count; i++) {
+        char *x = 0, *y = 0; size_t m = 0, n = 0; FILE *f = a.open(&x, &m), *g = b.open(&y, &n); const char *what = "closed";
+        if (!f || !g) { bad("open_memstream", "", f ? "open" : "NULL", g ? "open" : "NULL"); return; }
+        for (int k = below(30); k; k--) {
+            int c = 'A' + below(26); size_t some = below(8) ? below(50) : below(9000); const char *t = text + 9000 - some; long u = 0, w = 0, to;
+            switch (below(7)) {
+            case 0: case 1: what = "fputc"; u = a.put(c, f); w = b.put(c, g); break;
+            case 2: what = "fputs"; u = a.puts(t, f) >= 0; w = b.puts(t, g) >= 0; break;
+            case 3: what = "fwrite"; u = a.write(t, 1, some, f); w = b.write(t, 1, some, g); break;
+            case 4: what = "fprintf"; u = a.print(f, "%d-%s|", k, t); w = b.print(g, "%d-%s|", k, t); break;
+            case 5: what = "fflush"; u = a.flush(f); w = b.flush(g); if (m != n || memcmp(x, y, n + 1)) w = -77; break;
+            case 6: what = "fseek"; to = below(60); if (to > b.tell(g)) to = b.tell(g); u = a.seek(f, to, SEEK_SET); w = b.seek(g, to, SEEK_SET); break;
+            }
+            checks++;
+            if (u != w || a.tell(f) != b.tell(g)) { snprintf(p, 60, "%ld at %ld", u, a.tell(f)); snprintf(q, 60, "%ld at %ld", w, b.tell(g)); bad("a stream in memory", what, p, q); break; }
+        }
+        a.close(f); b.close(g); checks++;
+        if (m != n || memcmp(x, y, n + 1)) { snprintf(p, 60, "%zu bytes", m); snprintf(q, 60, "%zu bytes", n); bad("a stream in memory", what, p, q); }
+        o_free(x); free(y);
+    }
+}
 static void streams(void *l, long count) {
     struct streams a = streamsOf(l), b = streamsOf(RTLD_DEFAULT); char p[200], q[200]; const char *dir = getenv("TMPDIR");
     snprintf(p, 200, "%s/text.XXXXXX", dir ? dir : "/tmp"); strcpy(q, p);
@@ -328,12 +362,12 @@ int main(int n, char **v) {
     if (n < 2) return 2;
     void *l = dlopen(v[1], RTLD_NOW | RTLD_LOCAL);
     if (!l) { printf("%s\n", dlerror()); return 2; }
-    o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location");
+    o_free = dlsym(l, "free"); o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location");
     for (int i = 0; i < 2; i++) { const char *name = i ? "__isoc23_sscanf" : "__isoc99_sscanf"; o_scan[i] = dlsym(l, name); scan[i] = dlsym(RTLD_DEFAULT, name); if (!scan[i]) scan[i] = scan[0]; }
     o_vsnprintf = dlsym(l, "vsnprintf"); o_sscanf = dlsym(l, "sscanf"); o_gmtime_r = dlsym(l, "gmtime_r");
     long count = n > 2 ? atol(v[2]) : 100000;
     if (n > 3) state ^= strtoull(v[3], 0, 0) * 0x9E3779B97F4A7C15ull;
-    numbers(count); wholes(count); printed(count); patterns(count); scans(count); times(count); streams(l, count / 40);
+    numbers(count); wholes(count); printed(count); patterns(count); scans(count); times(count); streams(l, count / 40); memories(l, count / 40);
     if (wrong) { printf("FAIL numbers and text: %lu of %lu checks\n", wrong, checks); return 1; }
     printf("ok   numbers and text: %lu checks as glibc's\n", checks);
     return 0;
