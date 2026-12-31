@@ -1,0 +1,456 @@
+// sink: a value is made where it is read.
+//
+// A function that takes a struct by value reads all its fields at once
+// and then asks one question after the other of the first; every other
+// field is kept in a register or the frame through ways that never read
+// it. Two rules, on the function as the late passes leave it:
+//
+// 1. A compare with a constant that several branches ask is made again
+//    in front of each of them: the branch reads the flags, and no 0 or 1
+//    is kept from one to the next. (What is compared is there anyway.)
+//
+// 2. A value none of whose readers stands in its own block is made in
+//    the blocks that read it instead, when those together run less often
+//    than its own: the places are the readers' blocks that no other of
+//    them dominates, two of them replaced by the block above both when
+//    that runs no more often than the two. What moves is a pure
+//    operation, and a plain load where nothing that may write what it
+//    reads stands on a way between (every way back from the place to the
+//    block it leaves is looked at). A place lies in no loop its own
+//    block is outside of. A load that has to be made whoever reads it
+//    (ir.keepsRead) stays.
+//
+// Blocks from the last to the first, a block's nodes from its end: the
+// readers have moved before what they read is asked. A moved node's
+// copies stand first in their blocks, behind the phis.
+const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const alias = @import("../alias.mlx")
+const cfg = @import("../cfg.mlx")
+const uses = @import("../uses.mlx")
+
+const NONE32: u32 = 0xFFFFFFFF
+// The places one value may be made in, and the blocks looked through for
+// one load.
+const PLACES: u32 = 12
+const LOOK: u32 = 512
+
+const Sink = struct {
+    f: *ir.Func
+    forest: *cfg.Loops
+    uses: *uses.Uses
+    // Nodes from here on are this pass's copies.
+    old: u32
+    changes: u32
+    // Per old node: its first copy (they follow each other), and how many.
+    copies: [*]u32
+    copyCount: [*]u32
+    place: [PLACES]u32
+    places: u32
+    // Per block: seen in the walk `stamp`.
+    seen: [*]u32
+    stamp: u32
+    // Per block: nothing in it writes or orders anything (1), or
+    // something does (2); 0: not looked yet.
+    writes: [*]u8
+    stack: [*]u32
+}
+
+fn pay(k: *Sink) -> bool {
+    const s = k.*.f.*.session
+    if s.*.fuel == 0 { return false }
+    s.*.fuel -= 1
+    k.*.changes += 1
+    return true
+}
+
+inline fn constant(f: *ir.Func, value: u32) -> bool { return value == NONE32 || f.*.nodes[value].op == ops.CONST }
+
+// --- rule 1 ---
+
+fn askAgain(k: *Sink, id: u32) -> void {
+    const f = k.*.f
+    const b = ir.resolve(f, f.*.nodes[id].b)
+    if !constant(f, b) { return }
+    const count = uses.count(k.*.uses, id)
+    if count < 2 { return }
+    // (One reader keeps it: the branch of its own block, else any.)
+    var keeper: u32 = NONE32
+    var at: u32 = 0
+    while at < count {
+        const user = uses.at(k.*.uses, id, at)
+        const branch = f.*.nodes[user].op == ops.BRIF
+        if !branch { keeper = user }
+        if branch && f.*.nodes[user].block == f.*.nodes[id].block && keeper == NONE32 { keeper = user }
+        at += 1
+    }
+    if keeper == NONE32 { keeper = uses.at(k.*.uses, id, 0) }
+    at = 0
+    while at < count {
+        const user = uses.at(k.*.uses, id, at)
+        if f.*.nodes[user].op == ops.BRIF && user != keeper && pay(k) {
+            f.*.currentSource = f.*.sources[id]
+            const copy = ir.add(f, f.*.nodes[user].block, user, ops.ICMP, f.*.nodes[id].ty, ir.resolve(f, f.*.nodes[id].a), b, NONE32)
+            f.*.nodes[copy].flags = f.*.nodes[id].flags
+            f.*.nodes[user].a = copy
+        }
+        at += 1
+    }
+}
+
+// --- rule 2 ---
+
+// What may move: no effect but a plain read, and nothing selection makes
+// where it is read (constants, addresses).
+fn movable(f: *ir.Func, id: u32) -> bool {
+    const n = &f.*.nodes[id]
+    const op = n.*.op
+    if op == ops.LOAD {
+        const m = &f.*.mems[n.*.aux]
+        return (m.*.flags >> ir.M_ORDER_SHIFT) == 0 && m.*.flags & ir.M_WEAK == 0 && !ir.keepsRead(f, id)
+    }
+    if op == ops.PHI || op == ops.PARAM || op == ops.CONST || op == ops.OADDR || op == ops.GADDR || op == ops.PROJ || op == ops.FWD || op == ops.OPAQUE { return false }
+    return n.*.ty != ops.T_NONE && ops.effects(ir.infoOf(f, id)) == 0
+}
+
+fn above(f: *ir.Func, a: u32, b: u32) -> u32 {
+    var x = a
+    var y = b
+    while x != y {
+        while f.*.blocks[x].rpo > f.*.blocks[y].rpo { x = f.*.blocks[x].idom }
+        while f.*.blocks[y].rpo > f.*.blocks[x].rpo { y = f.*.blocks[y].idom }
+    }
+    return x
+}
+
+// Whether block `at` lies in no loop that block `from` is outside of.
+fn sameLoops(k: *Sink, at: u32, from: u32) -> bool {
+    const f = k.*.f
+    const inner = f.*.blocks[at].loop
+    if inner == NONE32 { return true }
+    var loop = f.*.blocks[from].loop
+    while loop != NONE32 {
+        if loop == inner { return true }
+        loop = k.*.forest.*.parent[loop]
+    }
+    return false
+}
+
+// A reader in block `where` of a value of block `home`. False: the value
+// is needed at home.
+fn placed(k: *Sink, home: u32, where: u32) -> bool {
+    const f = k.*.f
+    if where == NONE32 || f.*.blocks[where].rpo == NONE32 { return false }
+    var p = where
+    while p != home && !sameLoops(k, p, home) { p = f.*.blocks[p].idom }
+    if p == home { return false }
+    var at: u32 = 0
+    var kept: u32 = 0
+    while at < k.*.places {
+        const q = k.*.place[at]
+        if cfg.dominates(f, q, p) { return true }
+        if !cfg.dominates(f, p, q) {
+            k.*.place[kept] = q
+            kept += 1
+        }
+        at += 1
+    }
+    k.*.places = kept
+    if kept == PLACES {
+        // (Full: this one and the last one share the block above both.)
+        const m = above(f, p, k.*.place[kept - 1])
+        return m != home && placed(k, home, m)
+    }
+    k.*.place[kept] = p
+    k.*.places = kept + 1
+    return true
+}
+
+fn readersOf(k: *Sink, id: u32, user: u32, home: u32) -> bool {
+    const f = k.*.f
+    const n = &f.*.nodes[user]
+    if n.*.op != ops.PHI { return n.*.block != home && placed(k, home, n.*.block) }
+    const count = f.*.blocks[n.*.block].predCount
+    var e: u32 = 0
+    while e < count {
+        if ir.resolve(f, ir.phiArg(f, user, e)) == id {
+            const from = ir.predBlock(f, n.*.block, e)
+            if from == home || !placed(k, home, from) { return false }
+        }
+        e += 1
+    }
+    return true
+}
+
+// Two places under one block that runs no more often than all the places
+// under it together: that one.
+fn merge(k: *Sink, home: u32) -> void {
+    const f = k.*.f
+    var again = true
+    while again && k.*.places > 1 {
+        again = false
+        var i: u32 = 0
+        while i < k.*.places && !again {
+            var j = i + 1
+            while j < k.*.places && !again {
+                const m = above(f, k.*.place[i], k.*.place[j])
+                if m != home && sameLoops(k, m, home) {
+                    var sum: u64 = 0
+                    var at: u32 = 0
+                    while at < k.*.places {
+                        if cfg.dominates(f, m, k.*.place[at]) { sum += @intCast(u64, f.*.blocks[k.*.place[at]].freq) }
+                        at += 1
+                    }
+                    if @intCast(u64, f.*.blocks[m].freq) <= sum {
+                        var kept: u32 = 0
+                        at = 0
+                        while at < k.*.places {
+                            if !cfg.dominates(f, m, k.*.place[at]) {
+                                k.*.place[kept] = k.*.place[at]
+                                kept += 1
+                            }
+                            at += 1
+                        }
+                        k.*.place[kept] = m
+                        k.*.places = kept + 1
+                        again = true
+                    }
+                }
+                j += 1
+            }
+            i += 1
+        }
+    }
+}
+
+fn effectsOf(f: *ir.Func, id: u32) -> u32 {
+    if f.*.nodes[id].op == ops.CALL { return f.*.calls[f.*.nodes[id].aux].effects }
+    return ops.effects(ir.infoOf(f, id))
+}
+
+fn mayChange(f: *ir.Func, writer: u32, load: u32, cls: u32) -> bool {
+    const effects = effectsOf(f, writer)
+    if effects & (ops.E_WRITE | ops.E_ORDERED) == 0 { return false }
+    if effects & ops.E_ORDERED != 0 && cls < ir.CLS_OBJECT && cls != ir.CLS_CONST { return true }
+    if f.*.nodes[writer].op == ops.STORE { return !alias.apart(f, writer, load) }
+    return alias.mayWrite(f, writer, cls)
+}
+
+fn changedFrom(f: *ir.Func, first: u32, load: u32, cls: u32) -> bool {
+    var at = first
+    while at != NONE32 {
+        if mayChange(f, at, load, cls) { return true }
+        at = f.*.nodes[at].next
+    }
+    return false
+}
+
+// Whether nothing in block b can change what the load reads.
+fn quiet(k: *Sink, b: u32, load: u32, cls: u32) -> bool {
+    const f = k.*.f
+    if k.*.writes[b] == 0 {
+        k.*.writes[b] = 1
+        var at = f.*.blocks[b].first
+        while at != NONE32 {
+            if effectsOf(f, at) & (ops.E_WRITE | ops.E_ORDERED) != 0 { k.*.writes[b] = 2 }
+            at = f.*.nodes[at].next
+        }
+    }
+    return k.*.writes[b] == 1 || !changedFrom(f, f.*.blocks[b].first, load, cls)
+}
+
+// Whether the load reads the same at every place as at home.
+fn unchanged(k: *Sink, id: u32, home: u32) -> bool {
+    const f = k.*.f
+    const cls = alias.classOf(f, id)
+    if changedFrom(f, f.*.nodes[id].next, id, cls) { return false }
+    k.*.stamp += 1
+    k.*.seen[home] = k.*.stamp
+    var depth: u32 = 0
+    var looked: u32 = 0
+    var at: u32 = 0
+    while at < k.*.places {
+        // (What stands in the place itself comes after the load.)
+        if k.*.seen[k.*.place[at]] != k.*.stamp {
+            if depth == LOOK { return false }
+            k.*.stack[depth] = k.*.place[at]
+            depth += 1
+        }
+        while depth > 0 {
+            depth -= 1
+            const b = k.*.stack[depth]
+            var e: u32 = 0
+            while e < f.*.blocks[b].predCount {
+                const from = ir.predBlock(f, b, e)
+                if k.*.seen[from] != k.*.stamp && f.*.blocks[from].rpo != NONE32 {
+                    k.*.seen[from] = k.*.stamp
+                    looked += 1
+                    if looked >= LOOK || depth >= LOOK { return false }
+                    if !quiet(k, from, id, cls) { return false }
+                    k.*.stack[depth] = from
+                    depth += 1
+                }
+                e += 1
+            }
+        }
+        at += 1
+    }
+    return true
+}
+
+fn cheaper(k: *Sink, id: u32, home: u32) -> bool {
+    const f = k.*.f
+    const mine = @intCast(u64, f.*.blocks[home].freq)
+    if mine == 0 { return false }
+    var sum: u64 = 0
+    var at: u32 = 0
+    while at < k.*.places {
+        sum += @intCast(u64, f.*.blocks[k.*.place[at]].freq)
+        at += 1
+    }
+    if f.*.nodes[id].op == ops.LOAD { return sum * 8 <= mine * 7 }
+    // (Two values kept for one: only where that is worth it.)
+    var varying: u32 = 0
+    const count = ir.valueCount(f, id)
+    var v: u32 = 0
+    while v < count {
+        if !constant(f, ir.resolve(f, ir.value(f, id, v))) { varying += 1 }
+        v += 1
+    }
+    if varying > 1 { return sum * 4 <= mine }
+    return sum * 8 <= mine * 7
+}
+
+fn replace(k: *Sink, user: u32, id: u32) -> void {
+    const f = k.*.f
+    const n = &f.*.nodes[user]
+    const phi = n.*.op == ops.PHI
+    const count = ir.valueCount(f, user)
+    var v: u32 = 0
+    while v < count {
+        if ir.resolve(f, ir.value(f, user, v)) == id {
+            const where = if phi { ir.predBlock(f, n.*.block, v) } else { n.*.block }
+            var at: u32 = 0
+            while at < k.*.places {
+                if cfg.dominates(f, k.*.place[at], where) {
+                    ir.setValue(f, user, v, k.*.copies[id] + at)
+                    break
+                }
+                at += 1
+            }
+        }
+        v += 1
+    }
+}
+
+fn move(k: *Sink, id: u32, home: u32) -> void {
+    const f = k.*.f
+    k.*.places = 0
+    const count = uses.count(k.*.uses, id)
+    if count == 0 { return }
+    var at: u32 = 0
+    while at < count {
+        const user = uses.at(k.*.uses, id, at)
+        if k.*.copyCount[user] == 0 {
+            if f.*.nodes[user].block == NONE32 || !readersOf(k, id, user, home) { return }
+        } else {
+            var c: u32 = 0
+            while c < k.*.copyCount[user] {
+                if !readersOf(k, id, k.*.copies[user] + c, home) { return }
+                c += 1
+            }
+        }
+        at += 1
+    }
+    merge(k, home)
+    if !cheaper(k, id, home) { return }
+    if f.*.nodes[id].op == ops.LOAD && !unchanged(k, id, home) { return }
+    if !pay(k) { return }
+    f.*.currentSource = f.*.sources[id]
+    k.*.copies[id] = f.*.nodeCount
+    k.*.copyCount[id] = k.*.places
+    at = 0
+    while at < k.*.places {
+        const copy = ir.make(f, f.*.nodes[id].op, f.*.nodes[id].ty, f.*.nodes[id].a, f.*.nodes[id].b, f.*.nodes[id].c)
+        f.*.nodes[copy].flags = f.*.nodes[id].flags
+        f.*.nodes[copy].aux = f.*.nodes[id].aux
+        f.*.origins[copy] = f.*.origins[id]
+        at += 1
+    }
+    if f.*.nodes[id].op == ops.LOAD {
+        at = 0
+        while at < k.*.places {
+            const m = &f.*.mems[f.*.nodes[id].aux]
+            const record = ir.addMem(f, m.*.disp, m.*.scale, m.*.bytes, m.*.flags, m.*.cls)
+            f.*.nodes[k.*.copies[id] + at].aux = record
+            at += 1
+        }
+    }
+    at = 0
+    while at < k.*.places {
+        ir.insert(f, k.*.place[at], ir.firstNonPhi(f, k.*.place[at]), k.*.copies[id] + at)
+        at += 1
+    }
+    at = 0
+    while at < count {
+        const user = uses.at(k.*.uses, id, at)
+        if k.*.copyCount[user] == 0 {
+            replace(k, user, id)
+        } else {
+            var c: u32 = 0
+            while c < k.*.copyCount[user] {
+                replace(k, k.*.copies[user] + c, id)
+                c += 1
+            }
+        }
+        at += 1
+    }
+    ir.unlink(f, id)
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    const s = f.*.session
+    const m = ir.mark(s)
+    var state: Sink = undefined
+    const k = &state
+    k.*.f = f
+    k.*.changes = 0
+    k.*.stamp = 0
+    k.*.forest = cfg.loops(f)
+    if f.*.flags & ir.F_IRREDUCIBLE != 0 {
+        ir.release(s, m)
+        return 0
+    }
+    cfg.frequencies(f)
+    k.*.uses = uses.build(f)
+    var id: u32 = 0
+    const compares = f.*.nodeCount
+    while id < compares {
+        if f.*.nodes[id].op == ops.ICMP && f.*.nodes[id].block != NONE32 && f.*.blocks[f.*.nodes[id].block].flags & ir.B_DEAD == 0 { askAgain(k, id) }
+        id += 1
+    }
+    if k.*.changes != 0 { k.*.uses = uses.build(f) }
+    k.*.old = f.*.nodeCount
+    unsafe {
+        k.*.copies = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, k.*.old) + 1) * 4, 4))
+        k.*.copyCount = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, k.*.old) + 1) * 4, 4))
+        k.*.seen = @ptrCast([*]u32, ir.alloc(s, (@intCast(usize, f.*.blockCount) + 1) * 4, 4))
+        k.*.writes = ir.alloc(s, @intCast(usize, f.*.blockCount) + 1, 1)
+        k.*.stack = @ptrCast([*]u32, ir.alloc(s, @intCast(usize, LOOK) * 4, 4))
+    }
+    var order = f.*.rpoCount
+    while order > 0 {
+        order -= 1
+        const b = f.*.rpoOrder[order]
+        if ir.succCount(f, b) == 0 { continue }
+        var at = f.*.blocks[b].last
+        while at != NONE32 {
+            const prev = f.*.nodes[at].prev
+            if at < k.*.old && movable(f, at) { move(k, at, b) }
+            at = prev
+        }
+    }
+    // (New nodes may have moved the function's arrays behind the mark.)
+    if k.*.changes == 0 { ir.release(s, m) } else { f.*.valid &= ~ir.A_USES }
+    return k.*.changes
+}

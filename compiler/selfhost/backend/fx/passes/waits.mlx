@@ -16,6 +16,10 @@
 // relaxed atomic loads, which every pass leaves where and as often as
 // they stand.
 //
+// A loop that calls functions known to only read (client.S_READS) can
+// wait too, on a load or on such a function's answer: its calls are made
+// calls that may do anything again, which ends every load's life.
+//
 // Runs once, before anything numbers, moves or forwards a load; an
 // object of the frame whose address is nowhere else is not another's to
 // write, its loads stay as they are.
@@ -43,29 +47,57 @@ const Waits = struct {
     loadCount: u32
     all: *loops.Bodies
     changes: u32
+    // The loop calls functions that only read (client.S_READS): it has a
+    // load to wait on (`waits`), nothing is rewritten.
+    asks: bool
+    waits: bool
 }
 
 fn ordered(f: *ir.Func, id: u32) -> bool {
     const n = &f.*.nodes[id]
     if n.*.op == ops.OBJLIVE || n.*.op == ops.OBJDEAD { return false }
     if n.*.op == ops.OPAQUE && n.*.flags & ops.OPQ_PURE != 0 { return false }
-    const effects = ops.effects(ir.opInfo(f, n.*.op))
+    const effects = if n.*.op == ops.CALL { f.*.calls[n.*.aux].effects } else { ops.effects(ir.opInfo(f, n.*.op)) }
     return effects & ops.E_ORDERED != 0 && effects & ops.E_WRITE != 0
+}
+
+// The object of the function's own frame an access is in (NONE32: none
+// that is known).
+fn ownObject(f: *ir.Func, id: u32) -> u32 {
+    var p: alias.Place = undefined
+    if !alias.placeOf(f, id, false, &p) || p.kind != alias.K_OBJECT { return NONE32 }
+    return p.root
 }
 
 // Whether the loop's nodes write class cls.
 fn written(w: *Waits, cls: u32) -> bool {
+    return writtenHere(w, cls, NONE32)
+}
+
+// `object` (not NONE32): by a store or a copy into that object itself.
+fn writtenHere(w: *Waits, cls: u32, object: u32) -> bool {
     const f = w.*.f
     var k: u32 = 0
     while k < w.*.all.*.count[w.*.loop] {
         var at = f.*.blocks[w.*.all.*.blocks[w.*.all.*.first[w.*.loop] + k]].first
         while at != NONE32 {
-            if ops.effects(ir.opInfo(f, f.*.nodes[at].op)) & ops.E_WRITE != 0 && alias.mayWrite(f, at, cls) { return true }
+            const op = f.*.nodes[at].op
+            if object != NONE32 {
+                if (op == ops.STORE || op == ops.MEMCPY || op == ops.MEMZERO) && ownObject(f, at) == object { return true }
+            } else if ops.effects(ir.opInfo(f, op)) & ops.E_WRITE != 0 && alias.mayWrite(f, at, cls) {
+                return true
+            }
             at = f.*.nodes[at].next
         }
         k += 1
     }
     return false
+}
+
+fn list(w: *Waits, read: u32) -> void {
+    if w.*.loadCount == LOADS { return }
+    w.*.loads[w.*.loadCount] = read
+    w.*.loadCount += 1
 }
 
 // Whether `value` comes from the loop's own counting; its loads go into
@@ -86,14 +118,17 @@ fn counts(w: *Waits, value: u32, depth: u32) -> bool {
     if n.*.op == ops.LOAD {
         const cls = alias.classOf(f, v)
         if cls == ir.CLS_WORLD {
-            if w.*.loadCount < LOADS {
-                w.*.loads[w.*.loadCount] = v
-                w.*.loadCount += 1
-            }
+            // (A local variable the loop itself sets, whoever else was
+            // given its address.)
+            const own = if w.*.asks { ownObject(f, v) } else { NONE32 }
+            if own != NONE32 && writtenHere(w, cls, own) { return true }
+            list(w, v)
         } else if cls != ir.CLS_CONST && written(w, cls) {
             return true
         }
     }
+    // (What a function that only reads found out.)
+    if n.*.op == ops.CALL && f.*.calls[n.*.aux].effects & ops.E_WRITE == 0 { list(w, v) }
     const operands = ir.valueCount(f, v)
     var result = false
     var k: u32 = 0
@@ -108,7 +143,12 @@ fn counts(w: *Waits, value: u32, depth: u32) -> bool {
 fn keep(w: *Waits, id: u32) -> void {
     const f = w.*.f
     const n = &f.*.nodes[id]
-    if n.*.op != ops.LOAD || n.*.b != NONE32 || f.*.mems[n.*.aux].bytes > 8 { return }
+    if w.*.asks {
+        w.*.waits = true
+        return
+    }
+    if n.*.op != ops.LOAD { return }
+    if n.*.b != NONE32 || f.*.mems[n.*.aux].bytes > 8 { return }
     if !loops.spend(f.*.session) { return }
     w.*.changes += 1
     if !ops.isFloat(n.*.ty) {
@@ -158,6 +198,22 @@ fn condition(w: *Waits, value: u32, depth: u32) -> void {
     }
 }
 
+fn callsWrite(w: *Waits) -> void {
+    const f = w.*.f
+    var k: u32 = 0
+    while k < w.*.all.*.count[w.*.loop] {
+        var at = f.*.blocks[w.*.all.*.blocks[w.*.all.*.first[w.*.loop] + k]].first
+        while at != NONE32 {
+            if f.*.nodes[at].op == ops.CALL && loops.spend(f.*.session) {
+                f.*.calls[f.*.nodes[at].aux].effects = ops.E_READ | ops.E_WRITE | ops.E_ORDERED
+                w.*.changes += 1
+            }
+            at = f.*.nodes[at].next
+        }
+        k += 1
+    }
+}
+
 pub fn run(f: *ir.Func) -> u32 {
     if f.*.abi != client.ABI_MLX || f.*.blockCount < 2 { return 0 }
     const forest = loops.forestOf(f)
@@ -184,12 +240,15 @@ pub fn run(f: *ir.Func) -> u32 {
     var l: u32 = 0
     while l < forest.*.count {
         w.*.loop = l
+        w.*.asks = false
+        w.*.waits = false
         var changes = false
         k = 0
         while k < w.*.all.*.count[l] && !changes {
             var at = f.*.blocks[w.*.all.*.blocks[w.*.all.*.first[l] + k]].first
             while at != NONE32 {
                 if ordered(f, at) { changes = true }
+                if f.*.nodes[at].op == ops.CALL { w.*.asks = true }
                 at = f.*.nodes[at].next
             }
             k += 1
@@ -200,6 +259,9 @@ pub fn run(f: *ir.Func) -> u32 {
             if last < known && (f.*.nodes[last].op == ops.BRIF || f.*.nodes[last].op == ops.SWITCH) { condition(w, f.*.nodes[last].a, 0) }
             k += 1
         }
+        // (A loop that waits while it calls: its calls end a load's life
+        // as every call does whose function is not known.)
+        if w.*.waits { callsWrite(w) }
         l += 1
     }
     return w.*.changes

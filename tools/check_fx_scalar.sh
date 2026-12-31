@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The scalar passes of the fast back end (compiler/selfhost/backend/fx/passes:
-# simplify, gvn, sccp, dse, ifconv, narrow), each on its own functions
+# simplify, gvn, sccp, dse, ifconv, narrow, sink), each on its own functions
 # of tests/fx/scalar: NAME.fx holds, for every rule of the pass, a
 # function where the rule acts and one where it must not; NAME.expected
 # is what the pass (then dce and clean) makes of them. The verifier and
@@ -22,7 +22,7 @@ if [[ -z "$fx" ]]; then
 fi
 tests=tests/fx/scalar
 total=0
-for name in simplify gvn sccp dse ifconv narrow; do
+for name in simplify gvn sccp dse ifconv narrow sink; do
     [[ -f "$tests/$name.fx" ]] || continue
     "$fx" verify "$tests/$name.fx" > /dev/null || fail "$name.fx is not taken by the verifier"
     "$fx" pass "$name,dce,clean" "$tests/$name.fx" > "$work/$name.out" || fail "$name: $(tail -1 "$work/$name.out")"
@@ -203,10 +203,10 @@ random_count=0
 for seed in 1 2 3 4 5 6 7 8; do
     python3 "$work/functions.py" "$seed" 250 > "$work/random.fx"
     case $((seed % 4)) in
-        0) order=simplify,gvn,sccp,dse,ifconv,narrow,simplify,gvn,sccp,dse,narrow ;;
-        1) order=sccp,ifconv,sccp,gvn,simplify,narrow,dse,ifconv,sccp ;;
-        2) order=narrow,gvn,dse,sccp,simplify,ifconv,simplify,sccp,gvn ;;
-        *) order=ifconv,simplify,sccp,narrow,gvn,sccp,dse,simplify ;;
+        0) order=simplify,gvn,sccp,dse,ifconv,narrow,simplify,gvn,sccp,dse,narrow,sink ;;
+        1) order=sink,sccp,ifconv,sccp,gvn,simplify,narrow,dse,ifconv,sccp ;;
+        2) order=narrow,gvn,dse,sink,sccp,simplify,ifconv,simplify,sccp,gvn,sink ;;
+        *) order=ifconv,simplify,sccp,narrow,sink,gvn,sccp,dse,simplify,sink ;;
     esac
     "$fx" pass "$order" "$work/random.fx" > "$work/random.out" || fail "random functions of seed $seed through $order: $(grep -m 3 -v '^  \|^func\|^b[0-9]*:\|^}' "$work/random.out")"
     random_count=$((random_count + 250))
