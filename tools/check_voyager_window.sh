@@ -49,6 +49,18 @@
 #  11. At rest, under a page that does nothing, the window's thread sleeps:
 #      it wakes at most 25 times a second (said; its wakes tell it what
 #      there is, and it looks by itself ten times a second).
+#  12. The pages' thread gives back what each of its turns took: under a page
+#      that computes and writes a title a second, the arena it runs in (the
+#      256 MiB of voyager_run's export) grows by less than 30 kB in eight
+#      seconds. (It grew by 5 kB a second at rest and by 17 under a busy page:
+#      Voyager ended after hours.)
+#  13. A tab behind another, with an animation that never ends, does not keep
+#      the frame clock awake (it woke 60 times a second).
+#  14. A frame of the page's that does not come holds a draw for a time and
+#      the window not at all: the window is closed over a script that never
+#      ends while its draw waits for that page (--no-compositing, where the
+#      page paints its frame itself; a card that hangs holds it the same way),
+#      and a frame that is late is shown when it is there.
 #
 #   tools/check_voyager_window.sh [--voyager PROGRAM] [--keep DIR]
 #     (Voyager built before: ./mlx build webkit-mlx-voyager. About two
@@ -105,12 +117,12 @@ ctrl() { echo "down 29"; for key in "$@"; do echo "down $key"; done; for key in 
 at() { echo "pointer $(( page_x + $1 )) $(( page_y + $2 ))"; }
 click() { echo "press 272"; echo "release 272"; }
 
-# run NAME PAGE: Voyager right under the test host, which plays NAME.script;
+# run NAME PAGE [OPTION]: Voyager right under the test host, which plays NAME.script;
 # its status in `status`, its trace in NAME.log, the host's (each line with
 # the monotonic clock's milliseconds before it) in NAME.host.
 status=0
 run() {
-    local name=$1 target=$2 host_pid
+    local name=$1 target=$2 option=${3:-} host_pid
     log=$work/$name.log
     { "$work/test-host" "host-$name" "$work/us.xkb" "$work/$name.script" 2>&1; echo "host ends with $?"; } |
         python3 -I -c 'import sys, time
@@ -119,7 +131,7 @@ for line in sys.stdin:
     host_pid=$!
     for _ in $(seq 1 100); do [[ -S "$XDG_RUNTIME_DIR/host-$name" ]] && break; sleep 0.05; done
     status=0
-    WAYLAND_DISPLAY="host-$name" VOYAGER_TRACE=1 MLX_THREAD_CHECK=1 timeout 90 "$voyager" "$target" > /dev/null 2> "$log" || status=$?
+    WAYLAND_DISPLAY="host-$name" VOYAGER_TRACE=1 MLX_THREAD_CHECK=1 timeout 90 "$voyager" $option "$target" > /dev/null 2> "$log" || status=$?
     wait "$host_pid"
     grep -q "host ends with 0$" "$work/$name.host" || fail "the test host failed ($name): $(tail -1 "$work/$name.host")"
 }
@@ -404,5 +416,77 @@ ends_well "a page at rest"
 wakes=$(cat "$work/rest.wakes")
 [[ "$wakes" -le 25 ]] || fail "at rest the window's thread wakes $wakes times a second"
 echo "ok   at rest the window's thread wakes $wakes times a second"
+
+# 12 and 13: looked at from beside: LOOK NAME BEFORE SPAN: after BEFORE seconds
+# of a run under host-NAME, over SPAN seconds, what its largest arena of 256 MiB
+# grew by (kB) and how often a second its frame clock woke.
+look() {
+    python3 -I - "$XDG_RUNTIME_DIR" "$1" "$2" "$3" > "$work/$1.look" << 'PYTHON'
+import glob, os, re, sys, time
+runtime, name, before, span = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
+def voyager():
+    for task in glob.glob("/proc/[0-9]*/task/[0-9]*/comm"):
+        try:
+            if open(task).read() != "window\n": continue
+            said = open(task.split("/task/")[0] + "/environ", "rb").read().split(b"\0")
+            if b"WAYLAND_DISPLAY=host-" + name.encode() in said and b"XDG_RUNTIME_DIR=" + os.fsencode(runtime) in said: return task.split("/task/")[0]
+        except OSError: pass
+def arenas(process):
+    found, at = {}, None
+    for line in open(process + "/smaps"):
+        head = re.match(r"([0-9a-f]+)-([0-9a-f]+) rw\S* \S+ \S+ \d+\s*$", line)
+        if head: at = head[1] if 200 << 20 <= int(head[2], 16) - int(head[1], 16) <= 300 << 20 else None
+        elif re.match(r"[0-9a-f]+-[0-9a-f]+ ", line): at = None
+        elif at and line.startswith("Rss:"): found[at] = int(line.split()[1])
+    return found
+def clock(process):
+    wakes = 0
+    for task in glob.glob(process + "/task/*"):
+        if open(task + "/comm").read().startswith("MlxDisplayLink"):
+            wakes += sum(int(n) for n in re.findall(r"ctxt_switches:\s+(\d+)", open(task + "/status").read()))
+    return wakes
+until = time.monotonic() + 30
+while not (process := voyager()) and time.monotonic() < until: time.sleep(0.1)
+time.sleep(before)
+grown, woke, begun = arenas(process), clock(process), time.monotonic()
+time.sleep(span)
+after = arenas(process)
+print(len(after), max((after[at] - grown.get(at, 0) for at in after), default=-1), round((clock(process) - woke) / (time.monotonic() - begun)))
+PYTHON
+}
+
+# 12
+printf 'title events\nwait 13500\nclose\n' > "$work/arena.script"
+look arena 4 8 &
+looks=$!
+run arena "$page?busy=30,20"
+wait "$looks" || fail "the pages' thread was not looked at"
+ends_well "a page that computes, looked at for eight seconds"
+read -r arenas grown _ < "$work/arena.look"
+[[ "$arenas" -ge 1 ]] || fail "no arena of 256 MiB was found: look at what the pages' thread runs in now"
+[[ "$grown" -lt 30 ]] || fail "the arena of the pages' thread grew by $grown kB in eight seconds"
+echo "ok   the pages' thread gives back what its turns took: its arena grew by $grown kB in eight seconds"
+
+# 13
+{ echo "title animation"; echo "wait 1000"; ctrl 20; echo "wait 9000"; echo "close"; } > "$work/behind.script"
+look behind 5 3 &
+looks=$!
+run behind "file://$repo_root/projects/voyager/tests/animation.html"
+wait "$looks" || fail "the frame clock was not looked at"
+ends_well "an animation in a tab behind"
+read -r _ _ woke < "$work/behind.look"
+[[ "$woke" -le 20 ]] || fail "an animation in a tab behind wakes the frame clock $woke times a second"
+echo "ok   an animation in a tab behind: the frame clock wakes $woke times a second"
+
+# 14
+{ echo "title hang:ready"; echo "wait 500"; echo "down 30"; echo "up 30"; echo "wait 1200"; ctrl 42 48; echo "wait 1500"; echo "close"; } > "$work/latedraw.script"
+run latedraw "file://$repo_root/projects/voyager/tests/hang.html?forever" --no-compositing
+grep -q "^voyager: the page's frame is late$" "$log" || fail "no draw waited for a page that hangs (--no-compositing)"
+ends_well "the window closed while its draw waits for a page that hangs"
+{ echo "title hang:ready"; echo "wait 500"; echo "down 30"; echo "up 30"; echo "wait 1200"; ctrl 42 48; echo "wait 7500"; echo "close"; } > "$work/lateshown.script"
+run lateshown "file://$repo_root/projects/voyager/tests/hang.html" --no-compositing
+ends_well "a frame that comes late"
+grep -q "^voyager: the late frame is there$" "$log" || fail "the frame that was late never came"
+echo "ok   a page's frame that is late, and one that never comes: the window goes on, is closed, status 0"
 log=
 echo "check_voyager_window.sh: all checks passed"
