@@ -21,6 +21,11 @@
 #     overflow is said and the program goes on: the wrapped results, and
 #     the same places said, as tests/support/overflow_goes_on.mlx's.
 #   - An exported variable of a shared object is reached through the GOT.
+#   - Four random programs (tools/fx/random_mlx.py: checked, wrapping and
+#     saturating arithmetic of every width, bounds, optionals, error
+#     unions, loops) give the same numbers and end in the same traps at
+#     the same lines, also where an overflow wraps or is only reported;
+#     more of them: tools/fx/random_mlx.py --run COMPILER COUNT SEED.
 #   - The compiler itself, built with MLX_FX=2, compiles itself to the
 #     same bytes as the compiler built without.
 #   - Runtime tests of the repository's own suite (tests/*.mlx; the ones
@@ -144,6 +149,9 @@ for kind in --shared --plugin; do
 done
 [[ $(grep -c GLOB_DAT "$work/plain") -ge 1 ]] || fail "native_library.mlx has no exported variable in the GOT"
 echo "ok   an exported variable of a shared object is reached through the GOT"
+
+random=$(python3 tools/fx/random_mlx.py --run "$compiler" 4 1 2>&1) || fail "random programs: $random"
+echo "ok   $random"
 
 MLX_FX=2 "$compiler" --quiet compiler/selfhost/main.mlx -o "$work/mlx4" > "$work/log" 2>&1 || fail "mlx4 does not compile with MLX_FX=2: $(tail -2 "$work/log")"
 "$compiler" --quiet compiler/selfhost/main.mlx -o "$work/a" || fail "mlx4 does not compile"

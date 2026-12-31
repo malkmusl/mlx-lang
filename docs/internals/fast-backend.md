@@ -404,7 +404,9 @@ moved, joined or dropped, since it may trap and may not end.
 
 With `--wide-overflow=report` (`Config.reports`) an overflow is said and
 the program goes on with the wrapped number: no range comes from a check
-then, and each place keeps its own.
+then, and each place keeps its own. An address is said once, so a check
+that was copied (a loop's condition, a function copied into another) is
+said once for each copy.
 
 **Whose code it is.** A node says which instruction of the front end's it
 comes from; one that was copied says also for which call, and that call
@@ -426,9 +428,14 @@ only on ways that run less often is made there.
 
 `tools/check_fx_mlx.sh [--all] [COMPILER]` holds this: the same bytes
 without fx, `tests/fx/mlx` (what must be copied and what must not, waits,
-fields, 24 traps), the compiler built with fx compiles itself to the same
-bytes, and 20 tests of the suite, or with `--all` every one, end and print
-the same both ways.
+fields, 24 traps), four random programs, the compiler built with fx
+compiles itself to the same bytes, and 20 tests of the suite, or with
+`--all` every one, end and print the same both ways.
+`tools/fx/random_mlx.py --run COMPILER [COUNT] [FIRST_SEED]` makes more
+random programs, of what only Mlx has: checked, wrapping and saturating
+arithmetic of every width, bounds, optionals, error unions. Every call
+gives the same number, or ends in the same trap at the same line, in all
+three overflow modes.
 
 ## Not built yet
 
