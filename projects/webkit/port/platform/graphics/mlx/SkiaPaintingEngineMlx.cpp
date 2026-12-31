@@ -153,6 +153,41 @@ Ref<SkiaRecordingResult> SkiaPaintingEngine::record(const GraphicsLayerCoordinat
     return SkiaRecordingResult::create(recorder.finishRecordingAsPicture(), WTF::move(data), recordRect, RenderingMode::Unaccelerated, contentsOpaque, contentsScale);
 }
 
+// The surface of a tile's buffer (CoordinatedTileBuffer keeps it to itself),
+// named where C++ lets a protected member be named: an explicit
+// instantiation's arguments.
+template<typename Tag, typename Tag::Type member>
+struct MlxTileMember {
+    friend typename Tag::Type mlxTileMember(Tag) { return member; }
+};
+struct MlxTileSurface {
+    using Type = sk_sp<SkSurface> CoordinatedTileBuffer::*;
+    friend Type mlxTileMember(MlxTileSurface);
+};
+template struct MlxTileMember<MlxTileSurface, &CoordinatedTileBuffer::m_surface>;
+
+// Whether BUFFER, a texture of the GPU's, can be painted on this thread: its
+// surface is made here, with this thread's Skia GL context (made the first
+// time). CoordinatedAcceleratedTileBuffer::canvas(), which makes it
+// otherwise, takes for granted that there is one; but where the graphics
+// card was lost meanwhile there is none, and Voyager crashed: a page that is
+// scrolled has tiles on their way all the time. (Such a tile stays empty:
+// the page goes on with another compositor, its layers made anew.)
+static bool canPaintOnGPU(CoordinatedTileBuffer& buffer)
+{
+    auto& display = PlatformDisplay::sharedDisplay();
+    auto* context = display.skiaGLContext();
+    auto* skia = display.skiaGrContext();
+    RefPtr texture = static_cast<CoordinatedAcceleratedTileBuffer&>(buffer).texture();
+    if (!context || !skia || !texture || !context->makeContextCurrent())
+        return false;
+    auto surface = texture->createSkiaSurface(skia);
+    if (!surface)
+        return false;
+    buffer.*mlxTileMember(MlxTileSurface { }) = WTF::move(surface);
+    return true;
+}
+
 Ref<CoordinatedTileBuffer> SkiaPaintingEngine::replay(const GraphicsLayerCoordinated& layer, Ref<SkiaRecordingResult>&& recording, const IntRect& tileRect, const IntRect& dirtyRect)
 {
     Ref platformLayer = layer.coordinatedPlatformLayer();
@@ -162,8 +197,7 @@ Ref<CoordinatedTileBuffer> SkiaPaintingEngine::replay(const GraphicsLayerCoordin
     auto buffer = createBuffer(m_threadSafeGrContext ? RenderingMode::Accelerated : RenderingMode::Unaccelerated, dirtyRect.size(), recording->contentsOpaque());
     buffer->beginPainting();
     Function<void()> paint = [platformLayer = WTF::move(platformLayer), buffer = Ref { buffer }, dirtyRect, recording = WTF::move(recording)]() mutable {
-        // (On the GPU: this thread's Skia GL context, made the first time.)
-        if (buffer->isBackedByOpenGL() && !PlatformDisplay::sharedDisplay().skiaGLContext()) {
+        if (buffer->isBackedByOpenGL() && !canPaintOnGPU(buffer.get())) {
             buffer->completePainting();
             platformLayer->didPaintTile();
             return;
