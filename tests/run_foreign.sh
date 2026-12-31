@@ -152,18 +152,25 @@ fi
 # Which exports of a plugin make an arena: with --stack-arena it is 64 KiB
 # of the export's frame, so --report=frames (the frames above 32 KiB) names
 # exactly the exports `needs_*` of the fixture and none of its `free_*`; a
-# C host calls them all on four threads.
+# C host calls them all on four threads, there and in a plugin whose arenas
+# are mapped, and with words of its own in r14 and r15, which stay.
 if ! command -v python3 > /dev/null; then
     echo "skip plugin_own_arena (no python3)"
-elif output=$("$compiler" --quiet --plugin --stack-arena --report=frames tests/support/plugin_own_arena.mlx -o "$work/libownarena.so" 2>&1); then
+elif output=$("$compiler" --quiet --plugin --stack-arena --report=frames tests/support/plugin_own_arena.mlx -o "$work/libownarena.so" 2>&1 \
+    && "$compiler" --quiet --plugin tests/support/plugin_own_arena.mlx -o "$work/libownmapped.so" 2>&1); then
     made=$(grep -o 'plugin_own_arena.mlx:[0-9]*:[a-z_]*' <<< "$output" | sed 's/.*://' | sort | tr '\n' ' ')
-    if [[ "$made" == "needs_deep needs_end needs_pointer needs_recursion needs_register needs_text_call needs_value " ]] && python3 - "$work/libownarena.so" > "$work/output" 2>&1 <<'PY'
-import ctypes, os, sys, threading
-library = ctypes.CDLL(sys.argv[1])
-def function(name, *arguments):
-    made = getattr(library, name)
-    made.restype, made.argtypes = ctypes.c_int64, list(arguments) or [ctypes.c_int64]
-    return made
+    if [[ "$made" == "needs_deep needs_end needs_order needs_pointer needs_recursion needs_register needs_text_call needs_value " ]] && python3 - "$work/libownarena.so" "$work/libownmapped.so" > "$work/output" 2>&1 <<'PY'
+import ctypes, mmap, os, sys, threading
+# call(function, value, page): the function with `page` in r14 and page + 8
+# in r15, as a C function may have them; -1 when they came back otherwise.
+#   push r14; push r15; push rbx; mov rax, rdi; mov rdi, rsi; mov r14, rdx;
+#   lea r15, [rdx + 8]; mov rbx, rdx; call rax; cmp r14, rbx; jne 1f;
+#   add rbx, 8; cmp r15, rbx; jne 1f; 2: pop rbx; pop r15; pop r14; ret;
+#   1: mov rax, -1; (as 2)
+code = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+code.write(bytes.fromhex('41564157534889f84889f74989d64c8d7a084889d3ffd04939de750f4883c3084939df75065b415f415ec348c7c0ffffffff5b415f415ec3'))
+call = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_void_p, ctypes.c_int64, ctypes.c_void_p)(ctypes.addressof(ctypes.c_char.from_buffer(code)))
+page = ctypes.addressof(ctypes.c_char.from_buffer(mmap.mmap(-1, 4096)))
 expected = {
     'free_leaf': lambda n: n + 7,
     'free_calls': lambda n: 2 * n + 1 + 3,
@@ -172,35 +179,51 @@ expected = {
     'free_value': lambda n: 6 * n,
     'needs_value': lambda n: 4 * n,
     'needs_deep': lambda n: 4 * n + 1,
+    'needs_order': lambda n: 4 * n + 3,
     'needs_recursion': lambda n: 1 if n % 2 == 0 else 4,
     'needs_pointer': lambda n: 4 * n + n % 2,
     'needs_register': lambda n: 2 * n,
     'needs_text_call': lambda n: 4 * n,
 }
-functions = {name: function(name) for name in expected}
-loop = function('free_loop', ctypes.c_char_p, ctypes.c_size_t)
-failures = []
-def work():
-    for n in range(500):
-        for name, value in expected.items():
-            # (One word chooses the function needs_pointer calls: the
-            # threads share it.)
-            if name == 'needs_pointer' and threading.active_count() > 1:
-                continue
-            if functions[name](n) != value(n):
-                failures.append((name, n))
-        if loop(bytes([n % 256]) * 9, 9) != 9 * (n % 256):
-            failures.append(('free_loop', n))
-work()
-threads = [threading.Thread(target=work) for _ in range(4)]
-for thread in threads: thread.start()
-for thread in threads: thread.join()
-assert not failures, failures[:3]
-child = os.fork()
-if child == 0:
-    function('needs_end')(5)
-    os._exit(1)
-assert os.waitpid(child, 0)[1] == 20 << 8, 'needs_end'
+for path in sys.argv[1:]:
+    library = ctypes.CDLL(path)
+    def function(name, *arguments):
+        made = getattr(library, name)
+        made.restype, made.argtypes = ctypes.c_int64, list(arguments) or [ctypes.c_int64]
+        return made
+    functions = {name: function(name) for name in expected}
+    loop = function('free_loop', ctypes.c_char_p, ctypes.c_size_t)
+    narrow = function('free_narrow', *[ctypes.c_uint64] * 4)
+    above = 0x5a5a5a5a5a5a5a5a
+    failures = []
+    def work():
+        for n in range(500):
+            for name, value in expected.items():
+                # (One word chooses the function needs_pointer calls: the
+                # threads share it.)
+                if name == 'needs_pointer' and threading.active_count() > 1:
+                    continue
+                if functions[name](n) != value(n):
+                    failures.append((name, n))
+            if loop(bytes([n % 256]) * 9, 9) != 9 * (n % 256):
+                failures.append(('free_loop', n))
+            # (Words with something above the arguments' own bits.)
+            given = (n & 0xff | above << 8, -n & 0xffff | above << 16, n | above << 32, n & 1 | above << 8)
+            if narrow(*[word & (1 << 64) - 1 for word in given]) != (n & 0xff) - n * 1000 + n * 100000000 + ((n & 1) << 60):
+                failures.append(('free_narrow', n))
+    work()
+    for name, value in expected.items():
+        if call(ctypes.cast(functions[name], ctypes.c_void_p), 7, page) != value(7):
+            failures.append((name, 'r14 and r15'))
+    threads = [threading.Thread(target=work) for _ in range(4)]
+    for thread in threads: thread.start()
+    for thread in threads: thread.join()
+    assert not failures, failures[:3]
+    child = os.fork()
+    if child == 0:
+        function('needs_end')(5)
+        os._exit(1)
+    assert os.waitpid(child, 0)[1] == 20 << 8, 'needs_end'
 PY
     then
         echo "ok   --plugin: an export makes an arena when it needs one, and only then"
