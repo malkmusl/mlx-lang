@@ -18,11 +18,15 @@
 //     at some 450), and its matches against each place looked at by
 //     ucol_strcoll.
 //
+// Texts end, and rooms, where memory does: a unit read or written behind
+// them is a crash.
+//
 // Prints how many comparisons agreed; exits 1 at the first that does not.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <unicode/ucol.h>
 #include <unicode/unorm2.h>
 #include <unicode/usearch.h>
@@ -50,6 +54,19 @@ static void fail(const char *what, const UChar *a, int na, const UChar *b, int n
     print("  b:", b, nb);
     exit(1);
 }
+
+// Room for `n` units with nothing behind it: the next page is not there.
+// (`which` of four such places, 64 KiB each.)
+static UChar *room(int which, int n) {
+    static char *places[4];
+    if (places[which] == NULL) {
+        places[which] = mmap(NULL, 69632, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (places[which] == MAP_FAILED || mprotect(places[which] + 65536, 4096, PROT_NONE) != 0) { printf("FAIL no memory\n"); exit(1); }
+    }
+    return (UChar *)(places[which] + 65536) - n;
+}
+
+static const UChar *atEnd(int which, const UChar *s, int n) { return memcpy(room(which, n), s, sizeof(UChar) * (size_t)n); }
 
 // Letters that marks, contractions, prefixes and tailorings are about.
 static const uint32_t FEW[] = {
@@ -97,7 +114,7 @@ static void compare(UCollator *c, const char *name, int identical, UChar *a, int
     static uint8_t ka[20000], kb[20000];
     int la = ucol_getSortKey(c, a, na, ka, sizeof ka), lb = ucol_getSortKey(c, b, nb, kb, sizeof kb);
     int keys = sign(memcmp(ka, kb, (size_t)(la < lb ? la : lb)));
-    int direct = ucol_strcoll(c, a, na, b, nb), turned = ucol_strcoll(c, b, nb, a, na);
+    int direct = ucol_strcoll(c, atEnd(0, a, na), na, atEnd(1, b, nb), nb), turned = ucol_strcoll(c, b, nb, a, na);
     if (direct != -turned) fail("ucol_strcoll turned around", a, na, b, nb);
     // (Texts of one NFD are told apart by the identical level alone.)
     if (keys != direct && !(identical && keys == 0)) {
@@ -178,15 +195,16 @@ static void normal(const UNormalizer2 *form, const char *name) {
         memcpy(pieces + before, a, sizeof(UChar) * (size_t)n);
         if (unorm2_normalize(form, pieces + before, n, pieces, 8000 - before, &status) != nw || memcmp(whole, pieces, sizeof(UChar) * (size_t)nw) != 0) fail("normalized over the text", a, n, pieces, nw);
         int same = nw == n && memcmp(whole, a, sizeof(UChar) * (size_t)n) == 0;
-        if (unorm2_isNormalized(form, a, n, &status) != same || unorm2_quickCheck(form, a, n, &status) != (same ? UNORM_YES : UNORM_NO)) fail("unorm2_isNormalized", a, n, whole, nw);
+        const UChar *there = atEnd(0, a, n);
+        if (unorm2_isNormalized(form, there, n, &status) != same || unorm2_quickCheck(form, there, n, &status) != (same ? UNORM_YES : UNORM_NO)) fail("unorm2_isNormalized", a, n, whole, nw);
         // Every room: the length all the same, what fits as it is, and
         // nothing behind the room.
-        int room = (int)next((unsigned)nw + 1);
-        for (int i = 0; i < nw + 4; i++) pieces[i] = 0xEEEE;
+        int some = (int)next((unsigned)nw + 1), most = some;
+        UChar *out = room(1, some);
+        if (some > 0 && some < nw && whole[some - 1] >= 0xD800 && whole[some - 1] < 0xDC00) most--;
         status = U_ZERO_ERROR;
-        int short_ = unorm2_normalize(form, a, n, pieces, room, &status);
-        if (short_ != nw || (room < nw) != (status == U_BUFFER_OVERFLOW_ERROR)) fail("a short room", a, n, whole, nw);
-        for (int i = room; i < nw + 4; i++) if (pieces[i] != 0xEEEE) fail("written behind the room", a, n, whole, nw);
+        int length = unorm2_normalize(form, there, n, out, some, &status);
+        if (length != nw || (some < nw) != (status == U_BUFFER_OVERFLOW_ERROR) || memcmp(out, whole, sizeof(UChar) * (size_t)most) != 0) fail("a short room", a, n, whole, nw);
         agreed++;
     }
 }
@@ -323,11 +341,11 @@ static void map(Map one, const char *name, const UChar *s, int n) {
         print("  slow:", slow, ns);
         fail(name, s, n, quick, nq);
     }
-    int room = (int)next((unsigned)nq + 1);
-    for (int i = 0; i < nq + 4; i++) quick[i] = 0xEEEE;
+    int some = (int)next((unsigned)nq + 1), most = some;
+    UChar *out = room(1, some);
+    if (some > 0 && some < nq && slow[some - 1] >= 0xD800 && slow[some - 1] < 0xDC00) most--;
     status = U_ZERO_ERROR;
-    if (one(quick, room, s, n, 0, &status) != nq || (room < nq) != (status == U_BUFFER_OVERFLOW_ERROR)) fail("a short room", s, n, slow, ns);
-    for (int i = room; i < nq + 4; i++) if (quick[i] != 0xEEEE) fail("written behind the room", s, n, slow, ns);
+    if (one(out, some, atEnd(0, s, n), n, 0, &status) != nq || (some < nq) != (status == U_BUFFER_OVERFLOW_ERROR) || memcmp(out, slow, sizeof(UChar) * (size_t)most) != 0) fail("a short room", s, n, slow, ns);
     agreed++;
 }
 
