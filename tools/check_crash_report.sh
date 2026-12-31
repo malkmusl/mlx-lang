@@ -191,7 +191,7 @@ run_task crew
 grep -q '^  spawned at tests/support/crash_report_task.mlx:46:piece+0x1 at tests/support/crash_report_task.mlx:46$' "$work/task.crew.out" || fail "the report does not name the crew's piece" "$work/task.crew.out"
 "$compiler" --quiet tools/codemap/main.mlx -o "$work/codemap" || fail "mlx-codemap does not build"
 XDG_STATE_HOME="$work/state_task" "$work/codemap" -C "$repo_root" crashes tests/support/crash_report_task.mlx > "$work/task.crashes" || fail "mlx-codemap crashes failed"
-grep -q '^task spawned at tests/support/crash_report_task.mlx:38:4: function worker .* (crashy_task crashed in it 2x)$' "$work/task.crashes" || fail "mlx-codemap crashes does not put the crashes of a task together" "$work/task.crashes"
+grep -q '^task spawned at tests/support/crash_report_task.mlx:38:13: function worker .* (crashy_task crashed in it 2x)$' "$work/task.crashes" || fail "mlx-codemap crashes does not put the crashes of a task together" "$work/task.crashes"
 echo "ok   a task's failure names path:line:task, the worker and where the task was spawned; mlx-codemap crashes counts them by task"
 
 log="$work/state/mlx/crashes.log"
@@ -444,7 +444,7 @@ echo "ok   a crash among a million functions, 21 frames of long C++ names deep, 
 # the kept crashes on the functions of this tree.
 "$compiler" --quiet tools/codemap/main.mlx -o "$work/codemap" || fail "codemap does not build"
 XDG_STATE_HOME="$work/state" "$work/codemap" -C "$repo_root" crashes > "$work/crashes.txt" 2>&1 || fail "codemap crashes failed" "$work/crashes.txt"
-grep -q '^tests/support/crash_report.mlx:16:4: function middle (crashed here 2x)$' "$work/crashes.txt" || fail "codemap crashes does not list middle with its two crashes" "$work/crashes.txt"
+grep -q '^tests/support/crash_report.mlx:16:13: function middle (crashed here 2x)$' "$work/crashes.txt" || fail "codemap crashes does not list middle with its two crashes" "$work/crashes.txt"
 grep -q '^== crashy: illegal instruction ([^)]*), while compiling src/widget.c:12$' "$work/crashes.txt" || fail "codemap crashes does not show the context with the reason" "$work/crashes.txt"
 if [[ $cc_crashed -eq 1 ]]; then
     grep -q '^compiler/cc/[a-z0-9_]*\.mlx:[0-9]*:[0-9]*: function [A-Za-z0-9_]* (crashed here 1x)$' "$work/crashes.txt" || fail "codemap crashes does not list the function mlx-cc crashed in" "$work/crashes.txt"

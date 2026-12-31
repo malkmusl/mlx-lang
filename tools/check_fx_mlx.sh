@@ -99,7 +99,7 @@ while true; do
     done
     cases=$((cases + 1))
 done
-[[ $cases -gt 18 ]] || fail "traps.mlx has only $((cases - 1)) cases"
+[[ $cases -gt 24 ]] || fail "traps.mlx has only $((cases - 1)) cases"
 echo "ok   $((cases - 1)) cases of traps.mlx end as without fx, what they printed before the trap is there"
 
 MLX_FX=2 "$compiler" --quiet compiler/selfhost/main.mlx -o "$work/mlx4" > "$work/log" 2>&1 || fail "mlx4 does not compile with MLX_FX=2: $(tail -2 "$work/log")"
