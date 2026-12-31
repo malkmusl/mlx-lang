@@ -10,7 +10,10 @@
 //   - strtol, strtoul and theirs: every base, the limits, signs, spaces;
 //   - snprintf: %d to %x with flags, widths and precisions, %s and %c, %e %f
 //     %g of doubles and long doubles of any size, of short decimals, of
-//     whole numbers and of the middles where rounding turns.
+//     whole numbers and of the middles where rounding turns;
+//   - gmtime_r: a time of each day of 4000 years, any time, the first and
+//     the last there are;
+//   - streams: any calls that write (and read between), every buffering.
 //
 //   text LIBMLXC [COUNT] [SEED]     (COUNT values a kind, 100000 as a rule)
 //
@@ -23,6 +26,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 typedef uint64_t u64;
 static u64 state = 88172645463325252ull;
@@ -39,6 +45,7 @@ static unsigned long (*o_strtoul)(const char *, char **, int);
 static int (*o_atoi)(const char *);
 static int (*o_snprintf)(char *, size_t, const char *, ...);
 static int *(*o_errno)(void);
+static struct tm *(*o_gmtime_r)(const time_t *, struct tm *);
 static unsigned long checks, wrong;
 
 static void bad(const char *what, const char *text, const char *ours, const char *theirs) {
@@ -116,7 +123,7 @@ static void wholes(long count) {
     }
 }
 // (Each argument is reckoned twice: no rnd() among them.)
-#define SAME(...) do { char p[2600], q[2600]; memset(p, 'x', 64); memset(q, 'x', 64); size_t room = below(20) ? sizeof p : below(24); int m = snprintf(p, room, __VA_ARGS__), k = o_snprintf(q, room, __VA_ARGS__); checks++; if (m != k || (room && strcmp(p, q))) { q[300] = p[300] = 0; char what[90]; snprintf(what, 90, "snprintf %s ", f); bad(what, room < 30 ? "in a small room" : "", q, p); } } while (0)
+#define SAME(...) do { char p[2600], q[2600]; memset(p, 'x', 64); memset(q, 'x', 64); size_t room = below(20) ? sizeof p : below(24); int m = snprintf(p, room, __VA_ARGS__), k = o_snprintf(q, room, __VA_ARGS__); checks++; if (m != k || (room && strcmp(p, q))) { q[300] = p[300] = 0; char what[90]; snprintf(what, 90, "snprintf %s ", f); bad(what, room < 30 ? "in a small room" : "", p, q); } } while (0)
 static void printed(long count) {
     static const char *flag[] = { "", "", "", "", "-", "0", "+", " ", "#", "-+", "0+", " 0", "#0", "-#" };
     char f[60];
@@ -149,14 +156,79 @@ static void printed(long count) {
     for (int e = -1074; e < 1024; e++) for (int p = 0; p < 20; p += 1 + (p > 3) * 4) { snprintf(f, sizeof f, "%%.%de", p); SAME(f, ldexp(1, e)); SAME(f, nextafter(ldexp(1, e), 0)); snprintf(f, sizeof f, "%%.%dg", p); SAME(f, ldexp(1, e)); }
     for (int e = -323; e < 309; e++) for (int p = 0; p < 20; p++) { char t[20]; sprintf(t, "1e%d", e); double d = strtod(t, 0); snprintf(f, sizeof f, "%%.%dg", p); SAME(f, d); SAME(f, nextafter(d, 0)); SAME(f, nextafter(d, INFINITY)); snprintf(f, sizeof f, "%%.%de", p); SAME(f, d * 9.5); }
 }
+static void when(long at) {
+    struct tm a, b; memset(&a, 0, sizeof a); memset(&b, 0, sizeof b);
+    struct tm *x = gmtime_r(&at, &a), *y = o_gmtime_r(&at, &b); checks++;
+    char t[30], p[99] = "nothing", q[99] = "nothing"; snprintf(t, 30, "%ld", at);
+    if (x) snprintf(p, 99, "%d-%d-%d %d:%d:%d, %d %d %d %ld", a.tm_year, a.tm_mon, a.tm_mday, a.tm_hour, a.tm_min, a.tm_sec, a.tm_wday, a.tm_yday, a.tm_isdst, a.tm_gmtoff);
+    if (y) snprintf(q, 99, "%d-%d-%d %d:%d:%d, %d %d %d %ld", b.tm_year, b.tm_mon, b.tm_mday, b.tm_hour, b.tm_min, b.tm_sec, b.tm_wday, b.tm_yday, b.tm_isdst, b.tm_gmtoff);
+    if (strcmp(p, q)) bad("gmtime_r", t, p, q);
+}
+static void times(long count) {
+    for (long d = -800000; d < 800000; d++) when(d * 86400 + (d & 1 ? 0 : 86399));
+    for (long i = 0; i < count; i++) when((long)rnd() >> below(60));
+    static const long ends[] = { -67768040609740800, 67768036191676799, -62167219200, -62162035200, 0, 951782400, 4107542400, 13569465600 };
+    for (unsigned i = 0; i < sizeof ends / sizeof *ends; i++) for (long d = -100000; d <= 100000; d += 1 + (d < -3 || d > 3) * 996) when(ends[i] + d);
+}
+// The same calls on a stream of each library, each into a file of its own:
+// the answers, what the files hold after every flush, and at the end.
+struct streams {
+    FILE *(*open)(const char *, const char *); int (*close)(FILE *), (*flush)(FILE *), (*c)(int, FILE *), (*cu)(int, FILE *), (*s)(const char *, FILE *), (*su)(const char *, FILE *);
+    size_t (*w)(const void *, size_t, size_t, FILE *), (*r)(void *, size_t, size_t, FILE *); int (*p)(FILE *, const char *, ...), (*seek)(FILE *, long, int), (*set)(FILE *, char *, int, size_t); long (*tell)(FILE *);
+};
+static void *need(void *l, const char *name) { void *f = dlsym(l, name); if (!f) { printf("FAIL %s is missing\n", name); exit(1); } return f; }
+static struct streams streamsOf(void *l) {
+    struct streams t = { need(l, "fopen"), need(l, "fclose"), need(l, "fflush"), need(l, "fputc"), need(l, "putc_unlocked"), need(l, "fputs"), need(l, "fputs_unlocked"), need(l, "fwrite"), need(l, "fread"), need(l, "fprintf"), need(l, "fseek"), need(l, "setvbuf"), need(l, "ftell") };
+    return t;
+}
+static long held(int fd, char *to, size_t most) { return pread(fd, to, most, 0); }
+static void stream(struct streams *a, struct streams *b, const char *pathA, const char *pathB) {
+    static const char *modes[] = { "w", "w+", "a", "a+", "r+", "r" };
+    static char text[9001], x[200000], y[200000], own[2][9000];
+    for (int i = 0; i < 9000; i++) text[i] = 'a' + i % 26;
+    const char *mode = modes[below(6)]; char what[99], p[60], q[60];
+    FILE *f = a->open(pathA, mode), *g = b->open(pathB, mode); int fd = open(pathA, O_RDONLY), gd = open(pathB, O_RDONLY);
+    if (!f || !g || fd < 0 || gd < 0) { printf("FAIL no stream\n"); exit(1); }
+    int kind = below(5), size = 1 + below(9000);
+    if (kind < 4) { static const int ways[] = { _IOFBF, _IOLBF, _IONBF, _IOFBF }; a->set(f, kind == 3 ? 0 : own[0], ways[kind], size); b->set(g, kind == 3 ? 0 : own[1], ways[kind], size); }
+    long total = 0;
+    for (int step = 0; step < 60 && total < 150000; step++) {
+        long u = 0, w = 0; int does = below(12), n = below(8) ? below(40) : below(9000), c = below(5) ? 'A' + below(26) : below(2) ? 10 : 255; const char *line = text + 9000 - n;
+        snprintf(what, 99, "%s, buffering %d %d, step %d", mode, kind, size, step);
+        switch (does) {
+        case 0: case 1: u = a->c(c, f); w = b->c(c, g); break;
+        case 2: u = a->cu(c, f); w = b->cu(c, g); break;
+        case 3: case 4: u = a->s(line, f) >= 0; w = b->s(line, g) >= 0; break;
+        case 5: u = a->su(line, f) >= 0; w = b->su(line, g) >= 0; break;
+        case 6: case 7: u = a->w(text, 1 + n % 3, n / 3, f); w = b->w(text, 1 + n % 3, n / 3, g); break;
+        case 8: u = a->p(f, "%d %s\n%5c", step, line, c); w = b->p(g, "%d %s\n%5c", step, line, c); break;
+        case 9: u = a->flush(f); w = b->flush(g); { long h = held(fd, x, sizeof x), i = held(gd, y, sizeof y); if (h != i || memcmp(x, y, h > 0 ? h : 0)) { snprintf(p, 60, "%ld bytes", h); snprintf(q, 60, "%ld bytes", i); bad("a stream's file", what, p, q); } } break;
+        case 10: if (below(3) == 0) { u = a->seek(f, n, SEEK_SET); w = b->seek(g, n, SEEK_SET); } break;
+        case 11: if (below(3) == 0 && *mode != 'w' && *mode != 'a') { a->seek(f, 0, SEEK_CUR); b->seek(g, 0, SEEK_CUR); u = a->r(x, 1, n, f); w = b->r(y, 1, n, g); if (u == w && memcmp(x, y, u)) w = -1; a->seek(f, 0, SEEK_CUR); b->seek(g, 0, SEEK_CUR); } break;
+        }
+        total += n; checks++;
+        if (u == w) { u = a->tell(f); w = b->tell(g); does += 100; }
+        if (u != w) { snprintf(p, 60, "%d: %ld", does, u); snprintf(q, 60, "%d: %ld", does, w); bad("a stream", what, p, q); break; }
+    }
+    long u = a->close(f), w = b->close(g), h = held(fd, x, sizeof x), i = held(gd, y, sizeof y); checks++;
+    if (u != w || h != i || memcmp(x, y, h > 0 ? h : 0)) { snprintf(p, 60, "%ld, %ld bytes", u, h); snprintf(q, 60, "%ld, %ld bytes", w, i); bad("a closed stream's file", what, p, q); }
+    close(fd); close(gd);
+}
+static void streams(void *l, long count) {
+    struct streams a = streamsOf(l), b = streamsOf(RTLD_DEFAULT); char p[] = "/tmp/text.XXXXXX", q[] = "/tmp/text.XXXXXX";
+    int fd = mkstemp(p), gd = mkstemp(q); if (fd < 0 || gd < 0) { printf("FAIL no file\n"); exit(1); }
+    close(fd); close(gd);
+    for (long i = 0; i < count; i++) stream(&a, &b, p, q);
+    unlink(p); unlink(q);
+}
 int main(int n, char **v) {
     if (n < 2) return 2;
     void *l = dlopen(v[1], RTLD_NOW | RTLD_LOCAL);
     if (!l) { printf("%s\n", dlerror()); return 2; }
-    o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location");
+    o_strtod = dlsym(l, "strtod"); o_strtof = dlsym(l, "strtof"); o_strtol = dlsym(l, "strtol"); o_strtoul = dlsym(l, "strtoul"); o_atoi = dlsym(l, "atoi"); o_snprintf = dlsym(l, "snprintf"); o_errno = dlsym(l, "__errno_location"); o_gmtime_r = dlsym(l, "gmtime_r");
     long count = n > 2 ? atol(v[2]) : 100000;
     if (n > 3) state ^= strtoull(v[3], 0, 0) * 0x9E3779B97F4A7C15ull;
-    numbers(count); wholes(count); printed(count);
+    numbers(count); wholes(count); printed(count); times(count); streams(l, count / 40);
     if (wrong) { printf("FAIL numbers and text: %lu of %lu checks\n", wrong, checks); return 1; }
     printf("ok   numbers and text: %lu checks as glibc's\n", checks);
     return 0;

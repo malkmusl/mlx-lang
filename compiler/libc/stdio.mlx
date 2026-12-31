@@ -368,8 +368,23 @@ fn beginReading(file: usize) -> void {
     setReadPointers(file, buffer, buffer, buffer)
 }
 
-// `count` bytes to the stream (locked by the caller).
+// `count` bytes to the stream (locked by the caller). The usual case first:
+// a stream that writes, buffered in full, with room (beginWriting keeps the
+// end at the start for every other).
 pub fn putBytes(file: usize, source: usize, count: usize) -> usize {
+    const at = sys.getPointer(file + F_WRITE_PTR)
+    const end = sys.getPointer(file + F_WRITE_END)
+    if at < end && count <= end - at {
+        sys.copy(at, source, count)
+        sys.putPointer(file + F_WRITE_PTR, at + count)
+        return count
+    }
+    return putSlowly(file, source, count)
+}
+
+fn putSlowly(file: usize, source: usize, count: usize) -> usize {
+    // Nothing to write does not turn the stream to writing.
+    if count == 0 { return 0 }
     if flags(file) & WRITABLE == 0 {
         errno.set(sys.EBADF)
         addFlags(file, ERROR_SEEN)
@@ -516,6 +531,11 @@ fn forgetStream(file: usize) -> void {
     sys.unlock(&listLock)
 }
 
+// A file opened only to append stands at its end from the start, for ftell.
+fn toEnd(fd: i32, stream_flags: u32) -> void {
+    if stream_flags & (APPEND | READABLE) == APPEND { _ = sys.syscall3(sys.SYS_lseek, sys.int(fd), 0, 2) }
+}
+
 pub export fn fopen(path: usize, mode: usize) -> usize {
     standardStreams()
     const parsed = parseMode(mode)
@@ -525,6 +545,7 @@ pub export fn fopen(path: usize, mode: usize) -> usize {
     }
     const fd = unistd.open(path, parsed.1, 438)
     if fd < 0 { return 0 }
+    toEnd(fd, parsed.0)
     const file = newStream(fd, parsed.0)
     if file == 0 { _ = unistd.close(fd) }
     return file
@@ -563,6 +584,7 @@ pub export fn freopen(path: usize, mode: usize, handle: usize) -> usize {
             unlockFile(file)
             return 0
         }
+        toEnd(opened, parsed.0)
         if fd >= 0 {
             _ = unistd.dup2(opened, fd)
             _ = unistd.close(opened)
@@ -683,26 +705,47 @@ pub export fn fwrite(source: usize, size: usize, count: usize, handle: usize) ->
     lockFile(file)
     const written = putBytes(file, source, size * count)
     unlockFile(file)
-    return written / size
+    return if written == size * count { count } else { written / size }
 }
 
-pub export fn fwrite_unlocked(source: usize, size: usize, count: usize, handle: usize) -> usize { return fwrite(source, size, count, handle) }
+pub export fn fwrite_unlocked(source: usize, size: usize, count: usize, handle: usize) -> usize {
+    if size == 0 || count == 0 { return 0 }
+    const file = fileOf(handle)
+    if (size | count) >= 4294967296 && beyondBytes(file, size, count) { return 0 }
+    const written = putBytes(file, source, size * count)
+    return if written == size * count { count } else { written / size }
+}
+
+// A byte to the stream (locked by the caller), as the headers' inline putc.
+fn putByte(file: usize, value: i32) -> i32 {
+    const at = sys.getPointer(file + F_WRITE_PTR)
+    if at < sys.getPointer(file + F_WRITE_END) {
+        sys.put8(at, @intCast(u8, value & 255))
+        sys.putPointer(file + F_WRITE_PTR, at + 1)
+        return value & 255
+    }
+    return putByteSlowly(file, value)
+}
+noinline fn putByteSlowly(file: usize, value: i32) -> i32 {
+    var byte: u8 = @intCast(u8, value & 255)
+    return if putSlowly(file, @intFromPtr(&byte), 1) == 1 { @intCast(i32, byte) } else { -1 }
+}
 
 pub export fn fputc(value: i32, handle: usize) -> i32 {
     const file = fileOf(handle)
-    var byte: u8 = @intCast(u8, value & 255)
     lockFile(file)
-    const written = putBytes(file, @intFromPtr(&byte), 1)
+    const written = putByte(file, value)
     unlockFile(file)
-    return if written == 1 { @intCast(i32, byte) } else { -1 }
+    return written
 }
 
 pub export fn putc(value: i32, handle: usize) -> i32 { return fputc(value, handle) }
-pub export fn putc_unlocked(value: i32, handle: usize) -> i32 { return fputc(value, handle) }
-pub export fn fputc_unlocked(value: i32, handle: usize) -> i32 { return fputc(value, handle) }
+pub export fn putc_unlocked(value: i32, handle: usize) -> i32 { return putByte(fileOf(handle), value) }
+pub export fn fputc_unlocked(value: i32, handle: usize) -> i32 { return putByte(fileOf(handle), value) }
 pub export fn putchar(value: i32) -> i32 { return fputc(value, 2) }
-pub export fn putchar_unlocked(value: i32) -> i32 { return fputc(value, 2) }
-pub export fn __overflow(handle: usize, value: i32) -> i32 { return fputc(value, handle) }
+pub export fn putchar_unlocked(value: i32) -> i32 { return putByte(standardOut(), value) }
+// (Called by the inline putc_unlocked: the caller has the lock.)
+pub export fn __overflow(handle: usize, value: i32) -> i32 { return putByte(fileOf(handle), value) }
 
 pub export fn fputs(text: usize, handle: usize) -> i32 {
     const file = fileOf(handle)
@@ -713,7 +756,10 @@ pub export fn fputs(text: usize, handle: usize) -> i32 {
     return if written == length { 1 } else { -1 }
 }
 
-pub export fn fputs_unlocked(text: usize, handle: usize) -> i32 { return fputs(text, handle) }
+pub export fn fputs_unlocked(text: usize, handle: usize) -> i32 {
+    const length = sys.length(text)
+    return if putBytes(fileOf(handle), text, length) == length { 1 } else { -1 }
+}
 
 pub export fn puts(text: usize) -> i32 {
     const file = standardOut()
@@ -955,7 +1001,9 @@ pub export fn ftello(handle: usize) -> i64 {
         unlockFile(file)
         return at
     }
-    var position = unistd.lseek(descriptor(file), 0, 1)
+    // (What is written to an appending stream goes to the file's end.)
+    const from: i32 = if flags(file) & (WRITING | APPEND) == WRITING | APPEND { 2 } else { 1 }
+    var position = unistd.lseek(descriptor(file), 0, from)
     if position >= 0 {
         if flags(file) & READING != 0 {
             position -= @intCast(i64, unreadBytes(file))
