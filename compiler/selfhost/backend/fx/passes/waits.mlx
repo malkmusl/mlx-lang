@@ -6,19 +6,22 @@
 // a word a device writes. A load moved in front of such a loop, or
 // numbered as one before it, would never see the change.
 //
-// A loop can only be such a wait when nothing in it could already have
-// changed memory for the passes (a call, a fence, the spin-wait hint, an
-// atomic that writes: those end every load's life anyway), and what it
-// waits on decides a branch by itself: a comparison no part of which
-// comes from a loop's own counting. `while i < list.*.length` counts:
-// its load may go before the loop. `while word.* == 0` and the first
-// half of `while word.* == 0 && tries < 100` do not: their loads become
-// relaxed atomic loads, which every pass leaves where and as often as
-// they stand.
+// What a loop waits on decides a branch by itself: a comparison no part
+// of which comes from the loop's own counting. `while i < list.*.length`
+// counts: its load may go before the loop. `while word.* == 0` and the
+// first half of `while word.* == 0 && tries < 100` do not: their loads
+// become acquiring atomic loads (the same instruction), which every pass
+// leaves where and as often as they stand, and over which none carries a
+// value read before. That holds also where the loop calls something or
+// looks at the clock, which ends every load's life by itself: a record
+// read whole to see its mark, and read again once the mark is there
+// (`while mark(record.*) != turn { @pause() }`, then `record.*`), is read
+// again, since what stood before the mark in the first look may be older
+// than it.
 //
-// A loop that calls functions known to only read (client.S_READS) can
-// wait too, on a load or on such a function's answer: its calls are made
-// calls that may do anything again, which ends every load's life.
+// A loop can wait on the answer of a function known to only read
+// (client.S_READS) too: the calls of a loop that waits are made calls
+// that may do anything again.
 //
 // Runs once, before anything numbers, moves or forwards a load; an
 // object of the frame whose address is nowhere else is not another's to
@@ -34,6 +37,8 @@ const NONE32: u32 = 0xFFFFFFFF
 // The loads of one comparison, and how deep it is looked through.
 const LOADS: u32 = 16
 const DEPTH: u32 = 48
+// The order an acquiring load has in Mem.flags.
+const ACQUIRE: u8 = @intCast(u8, 2) << ir.M_ORDER_SHIFT
 
 const Waits = struct {
     f: *ir.Func
@@ -53,13 +58,6 @@ const Waits = struct {
     waits: bool
 }
 
-fn ordered(f: *ir.Func, id: u32) -> bool {
-    const n = &f.*.nodes[id]
-    if n.*.op == ops.OBJLIVE || n.*.op == ops.OBJDEAD { return false }
-    if n.*.op == ops.OPAQUE && n.*.flags & ops.OPQ_PURE != 0 { return false }
-    const effects = if n.*.op == ops.CALL { f.*.calls[n.*.aux].effects } else { ops.effects(ir.opInfo(f, n.*.op)) }
-    return effects & ops.E_ORDERED != 0 && effects & ops.E_WRITE != 0
-}
 
 // The object of the function's own frame an access is in (NONE32: none
 // that is known).
@@ -114,7 +112,6 @@ fn counts(w: *Waits, value: u32, depth: u32) -> bool {
         const own = f.*.blocks[n.*.block].loop
         if own != NONE32 && w.*.forest.*.header[own] == n.*.block { return true }
     }
-    if n.*.op == ops.MREAD { return true }
     if n.*.op == ops.LOAD {
         const cls = alias.classOf(f, v)
         if cls == ir.CLS_WORLD {
@@ -139,18 +136,18 @@ fn counts(w: *Waits, value: u32, depth: u32) -> bool {
     return result
 }
 
-// The load as a relaxed atomic one.
+// The load as an atomic one that nothing read before it is carried over:
+// what else the loop reads it reads in every turn, and behind the loop
+// memory is read anew.
 fn keep(w: *Waits, id: u32) -> void {
     const f = w.*.f
     const n = &f.*.nodes[id]
-    if w.*.asks {
-        w.*.waits = true
-        return
-    }
+    w.*.waits = true
     if n.*.op != ops.LOAD { return }
     if n.*.b != NONE32 || f.*.mems[n.*.aux].bytes > 8 { return }
     if !loops.spend(f.*.session) { return }
     w.*.changes += 1
+    f.*.mems[n.*.aux].flags |= ACQUIRE
     if !ops.isFloat(n.*.ty) {
         n.*.op = ops.ALOAD
         return
@@ -162,6 +159,13 @@ fn keep(w: *Waits, id: u32) -> void {
     f.*.nodes[id].aux = NONE32
 }
 
+// Whether the phi joins ways inside a loop's turn, not its turns.
+fn joins(w: *Waits, phi: u32) -> bool {
+    const f = w.*.f
+    const own = f.*.blocks[f.*.nodes[phi].block].loop
+    return own == NONE32 || w.*.forest.*.header[own] != f.*.nodes[phi].block
+}
+
 // Each comparison of a condition by itself.
 fn condition(w: *Waits, value: u32, depth: u32) -> void {
     const f = w.*.f
@@ -171,13 +175,13 @@ fn condition(w: *Waits, value: u32, depth: u32) -> void {
     if n.*.block == NONE32 || !loops.inLoop(f, w.*.forest, n.*.block, w.*.loop) { return }
     if depth < DEPTH {
         var apart = n.*.op == ops.AND || n.*.op == ops.OR || n.*.op == ops.XOR || n.*.op == ops.SELECT
-        if n.*.op == ops.PHI {
-            const own = f.*.blocks[n.*.block].loop
-            apart = own == NONE32 || w.*.forest.*.header[own] != n.*.block
-        }
-        if n.*.op == ops.ICMP {
-            const left = f.*.nodes[ir.resolve(f, n.*.a)].op
-            apart = left == ops.ICMP || left == ops.FCMP || left == ops.AND || left == ops.OR || left == ops.XOR || left == ops.PHI || left == ops.SELECT
+        if n.*.op == ops.PHI { apart = joins(w, v) }
+        if n.*.op == ops.ICMP && f.*.nodes[ir.resolve(f, n.*.b)].op == ops.CONST {
+            // (`(a && b) == 0`: what is asked is a and b. A counter, a phi
+            // of the loop's head, is not such a condition.)
+            const left = ir.resolve(f, n.*.a)
+            const asked = f.*.nodes[left].op
+            apart = asked == ops.ICMP || asked == ops.FCMP || asked == ops.AND || asked == ops.OR || asked == ops.XOR || asked == ops.SELECT || (asked == ops.PHI && joins(w, left))
         }
         if apart {
             const operands = ir.valueCount(f, v)
@@ -204,7 +208,7 @@ fn callsWrite(w: *Waits) -> void {
     while k < w.*.all.*.count[w.*.loop] {
         var at = f.*.blocks[w.*.all.*.blocks[w.*.all.*.first[w.*.loop] + k]].first
         while at != NONE32 {
-            if f.*.nodes[at].op == ops.CALL && loops.spend(f.*.session) {
+            if f.*.nodes[at].op == ops.CALL && f.*.calls[f.*.nodes[at].aux].effects & ops.E_WRITE == 0 && loops.spend(f.*.session) {
                 f.*.calls[f.*.nodes[at].aux].effects = ops.E_READ | ops.E_WRITE | ops.E_ORDERED
                 w.*.changes += 1
             }
@@ -242,26 +246,22 @@ pub fn run(f: *ir.Func) -> u32 {
         w.*.loop = l
         w.*.asks = false
         w.*.waits = false
-        var changes = false
         k = 0
-        while k < w.*.all.*.count[l] && !changes {
+        while k < w.*.all.*.count[l] {
             var at = f.*.blocks[w.*.all.*.blocks[w.*.all.*.first[l] + k]].first
             while at != NONE32 {
-                if ordered(f, at) { changes = true }
                 if f.*.nodes[at].op == ops.CALL { w.*.asks = true }
                 at = f.*.nodes[at].next
             }
             k += 1
         }
         k = 0
-        while k < w.*.all.*.count[l] && !changes {
+        while k < w.*.all.*.count[l] {
             const last = f.*.blocks[w.*.all.*.blocks[w.*.all.*.first[l] + k]].last
             if last < known && (f.*.nodes[last].op == ops.BRIF || f.*.nodes[last].op == ops.SWITCH) { condition(w, f.*.nodes[last].a, 0) }
             k += 1
         }
-        // (A loop that waits while it calls: its calls end a load's life
-        // as every call does whose function is not known.)
-        if w.*.waits { callsWrite(w) }
+        if w.*.waits && w.*.asks { callsWrite(w) }
         l += 1
     }
     return w.*.changes
