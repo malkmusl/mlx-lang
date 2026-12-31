@@ -42,6 +42,10 @@
 #      End and Home go to the end and the beginning of the page, of a box
 #      that scrolls and of an iframe, a field in the iframe is typed into,
 #      and the page hears which keys are held at a wheel step.
+#  10. A page that becomes shorter under the wheel, in an update that
+#      computes for 400 ms while the wheel turns on: it ends at its new
+#      end, not beyond it with nothing to see, and is scrolled back from
+#      there (ruler.html?cut).
 #
 #   tools/check_voyager_window.sh [--voyager PROGRAM] [--keep DIR]
 #     (Voyager built before: ./mlx build webkit-mlx-voyager. About two
@@ -356,5 +360,19 @@ for busy in "" "&busy=300,50"; do
     grep -q "^voyager: title ruler y:90 box:7600 frame:0 .* typed:framed held:none$" "$log" || fail "keys in a page, a box and an iframe${busy:+ (it computes)}: the page is left at \"$(grep "^voyager: title" "$log" | tail -1)\""
 done
 echo "ok   End and Home in the page, a box and an iframe, letters in the iframe's field, the held keys at the wheel: idle and over a page that computes"
+
+# 10: 5000 pixels high, 2000 after the cut; the window shows 860 of them (part
+# 5 left it smaller, and Voyager remembers that).
+for steps in 16 40; do
+    {
+        echo "title ruler y:0"; echo "resize 1440 900"; echo "title size:1220x860"; echo "wait 500"; at 600 400; echo "roll 7680 $steps 16"; echo "wait 1200"
+        echo "title ruler y:"; echo "scroll -7680"; echo "wait 700"; echo "close"
+    } > "$work/cut.script"
+    run cut "file://$repo_root/projects/voyager/tests/ruler.html?high=5000&fixed&cut=800,3000,400"
+    ends_well "a page cut short under $steps steps of the wheel: the last title was \"$(grep "^voyager: title" "$log" | tail -1)\""
+    grep -q "^voyager: title ruler y:1140 " "$log" || fail "a page cut short under $steps steps of the wheel is not brought to its new end, 1140: $(grep "^voyager: title" "$log" | tail -3)"
+    grep "^voyager: title" "$log" | tail -1 | grep -q "ruler y:1050 " || fail "a page cut short under $steps steps of the wheel is not scrolled back from its end: $(grep "^voyager: title" "$log" | tail -3)"
+done
+echo "ok   a page that becomes shorter while the wheel turns on over its long update stands at its new end, and is scrolled back from there"
 log=
 echo "check_voyager_window.sh: all checks passed"

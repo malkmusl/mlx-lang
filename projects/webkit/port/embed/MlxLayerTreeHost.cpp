@@ -41,6 +41,7 @@
 #include "ScrollbarsController.h"
 #include "ScrollingThread.h"
 #include "ScrollingTreeCoordinated.h"
+#include "ScrollingTreeFrameScrollingNode.h"
 #include "Settings.h"
 #include "SkiaBackingStore.h"
 #include "SkiaCompositingLayer.h"
@@ -429,6 +430,40 @@ private:
 // ---------------------------------------------------------------------------
 // Asynchronous scrolling
 
+// Where SCROLLER is within its end, if it stands beyond that by a pixel and
+// more (not by what two roundings of one size differ by).
+static std::optional<FloatPoint> withinEnd(const ScrollingTreeScrollingNode& scroller)
+{
+    auto within = ScrollableArea::scrollPositionFromOffset(scroller.clampedCurrentScrollOffset(), toFloatSize(scroller.scrollOrigin()));
+    auto beyond = scroller.currentScrollPosition() - within;
+    if (std::abs(beyond.width()) < 1 && std::abs(beyond.height()) < 1)
+        return std::nullopt;
+    return within;
+}
+
+// Whether a scroller of NODE's part of the tree stands beyond its end; and
+// each that does brought back to it, on the main thread, which hears of it
+// (after the scrolls that were still on their way to it: applyScrollUpdate).
+// The tree's lock is held.
+static bool standsBeyondEnd(const ScrollingTreeNode& node)
+{
+    if (auto* scroller = dynamicDowncast<ScrollingTreeScrollingNode>(node); scroller && withinEnd(*scroller))
+        return true;
+    return std::ranges::any_of(node.children(), [](auto& child) { return standsBeyondEnd(child.get()); });
+}
+
+static void bringWithinEnd(ScrollingTreeNode& node)
+{
+    if (auto* scroller = dynamicDowncast<ScrollingTreeScrollingNode>(node)) {
+        if (auto within = withinEnd(*scroller)) {
+            MLX_CHAIN("main", "scrolled beyond the new end meanwhile: from %.0f back to %.0f", scroller->currentScrollPosition().y(), within->y());
+            scroller->scrollTo(*within);
+        }
+    }
+    for (auto& child : node.children())
+        bringWithinEnd(child.get());
+}
+
 class MlxScrollingCoordinator final : public ThreadedScrollingCoordinator {
 public:
     static Ref<MlxScrollingCoordinator> create(Page& page)
@@ -447,6 +482,27 @@ private:
     {
         if (auto* tree = scrollingTree())
             downcast<ScrollingTreeCoordinated>(*tree).didCompletePlatformRenderingUpdate();
+    }
+
+    // The page, a frame or a box became shorter (or its window higher), and
+    // the scrolling thread went on scrolling meanwhile, by the size that it
+    // knew, over what is now the end. The main thread kept its own position
+    // within the new size, before it heard of that, and the tree takes a
+    // new size without a look at where it stands: nobody would bring the
+    // page back. It stood beyond its end, bare, and what is fixed in it out
+    // of the window (that is placed within the page), until the wheel was
+    // turned back: a list that takes away the mark of its loading under the
+    // wheel did it. (requestComposition hands no position over in the
+    // moment between.)
+    void commitTreeStateIfNeeded() final
+    {
+        ThreadedScrollingCoordinator::commitTreeStateIfNeeded();
+        RefPtr tree = scrollingTree();
+        if (!tree)
+            return;
+        Locker locker { tree->treeLock() };
+        if (RefPtr root = tree->rootNode())
+            bringWithinEnd(*root);
     }
 
     // A scroll that the scrolling thread animates has begun (a script's
@@ -1498,6 +1554,18 @@ void MlxLayerTreeHost::requestComposition(CompositionReason reason)
         // (The scrolling thread moved layers: their positions handed over
         // now, without the main thread; and a scroll is waited for.)
         mlxPaintSoon(500_ms);
+        // (The page has just become shorter than where it stands, and the
+        // main thread is about to bring it back, with an update:
+        // MlxScrollingCoordinator::commitTreeStateIfNeeded. The tree's lock
+        // is held here: ScrollingTreeCoordinated's
+        // applyLayerPositionsInternal, the one that asks on this thread.)
+        RefPtr<ScrollingTree> tree;
+        {
+            Locker locker { m_stateLock };
+            tree = m_scrollingTree;
+        }
+        if (RefPtr root = tree ? tree->rootNode() : nullptr; root && standsBeyondEnd(*root))
+            return;
         MLX_CHAIN("scroll", "layers' positions set");
         flushPendingState();
         if (!std::exchange(m_compositionRequiredInScrollingThread, false))

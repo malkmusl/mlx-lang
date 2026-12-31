@@ -1685,6 +1685,18 @@ What WebKit has for compositing, and what the port takes:
     wheel of 120 steps heard 120 events and was seven seconds behind; now
     26, their sum the same. A page that never answers keeps no queue: 8000
     steps over one leave the process as large as it was.
+  - A page, a frame or a box that becomes shorter while the scrolling
+    thread scrolls on by the size that it knew is brought back to its new
+    end with the commit that says so
+    (`MlxScrollingCoordinator::commitTreeStateIfNeeded`): the tree takes a
+    new size without a look at where it stands, and the main thread, which
+    was within the new size when it laid the page out, does not look
+    again. Such a page stood beyond its end, bare, what is fixed in it out
+    of the window, until the wheel was turned back (YouTube's list, which
+    takes the mark of its loading away: its head stood 152 pixels too low).
+    What the scrolling thread applies in the moment between is not handed
+    over (`requestComposition`). tools/check_voyager_window.sh plays it
+    (part 10).
   - A smooth scroll that the scrolling thread runs for a script or a key
     (`scrollTo` with `behavior: "smooth"`, Page Down) wakes the frame clock
     when it begins (`scrollAnimationBegins`: the tree says so through
