@@ -1,6 +1,7 @@
 // std::string (include/c++/string): a NUL-ended buffer of `room` bytes
 // holding `count` chars, grown by doubling.
 #include <string>
+#include <charconv>
 #include <utility>
 #include <string.h>
 #include <stdlib.h>
@@ -198,25 +199,15 @@ string string::substr(size_t position, size_t n) const {
 }
 
 size_t string::find(const char *text, size_t from) const {
-    size_t n = strlen(text);
-    if (from > count) return npos;
-    for (size_t i = from; i + n <= count; i++)
-        if (memcmp(chars + i, text, n) == 0) return i;
-    return npos;
+    return string_view(chars, count).find(string_view(text, strlen(text)), from);
 }
 
 size_t string::find(const string &other, size_t from) const {
-    size_t n = other.count;
-    if (from > count) return npos;
-    for (size_t i = from; i + n <= count; i++)
-        if (memcmp(chars + i, other.chars, n) == 0) return i;
-    return npos;
+    return string_view(chars, count).find(string_view(other.chars, other.count), from);
 }
 
 size_t string::find(char c, size_t from) const {
-    for (size_t i = from; i < count; i++)
-        if (chars[i] == c) return i;
-    return npos;
+    return string_view(chars, count).find(c, from);
 }
 
 size_t string::rfind(char c, size_t from) const {
@@ -352,39 +343,23 @@ bool operator>(const string &a, const string &b) { return a.compare(b) > 0; }
 bool operator>=(const string &a, const string &b) { return a.compare(b) >= 0; }
 
 static string formatted(const char *format, double value) {
-    char buffer[64];
-    snprintf(buffer, sizeof buffer, format, value);
-    string result(buffer);
-    return result;
+    // (The largest double has 309 digits before the point.)
+    char buffer[352];
+    int n = snprintf(buffer, sizeof buffer, format, value);
+    return string(buffer, (size_t)n);
 }
 
-string to_string(int value) {
-    char buffer[32];
-    snprintf(buffer, sizeof buffer, "%d", value);
-    string result(buffer);
-    return result;
+static string decimal(unsigned long value, bool negative) {
+    char buffer[24];
+    char *start = __decimal_digits(buffer + sizeof buffer, value);
+    if (negative) *--start = '-';
+    return string(start, (size_t)(buffer + sizeof buffer - start));
 }
 
-string to_string(unsigned value) {
-    char buffer[32];
-    snprintf(buffer, sizeof buffer, "%u", value);
-    string result(buffer);
-    return result;
-}
-
-string to_string(long value) {
-    char buffer[32];
-    snprintf(buffer, sizeof buffer, "%ld", value);
-    string result(buffer);
-    return result;
-}
-
-string to_string(unsigned long value) {
-    char buffer[32];
-    snprintf(buffer, sizeof buffer, "%lu", value);
-    string result(buffer);
-    return result;
-}
+string to_string(int value) { return decimal(value < 0 ? 0UL - (unsigned long)(long)value : (unsigned long)value, value < 0); }
+string to_string(unsigned value) { return decimal(value, false); }
+string to_string(long value) { return decimal(value < 0 ? 0UL - (unsigned long)value : (unsigned long)value, value < 0); }
+string to_string(unsigned long value) { return decimal(value, false); }
 
 string to_string(double value) { return formatted("%f", value); }
 string to_string(float value) { return formatted("%f", (double)value); }
