@@ -8165,6 +8165,16 @@ repair is a look at the ready queue before a processor idles
   the interrupt with one processor, the fault with four); the fifth,
   the ticks that take the lock with four, was 0 in the median this time
   (0 to 2 by run, as before). Nothing was recorded.
+- **(P) recorded anew** on 31 December 2026, by the owner's word
+  (60fa28c47; `tools/brix_passes.expected`). The workload is another one
+  since the coreutils gather their output (07297c20f): 17,971 calls for
+  816,152, together 365 million cycles in the kernel for 2,934 million.
+  The calls left are the dear ones, 20,310 instructions each with one
+  processor; the figures above (3,850) are with the coreutils of before.
+  Four bounds were raised by hand (the call at both processor counts,
+  the interrupt with one, `quiet_entries` with four). A few instructions
+  more in every call are now below this check's 1 percent:
+  `tools/check_brix_costs.sh` holds the cheap calls one by one.
 - **What is QEMU's, and what is not proven.** All of this is measured
   in QEMU's translated processors on a shared host. The size of the
   gain is QEMU's: there an interrupt to a halted processor and its way
