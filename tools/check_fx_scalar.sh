@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The scalar passes of the fast back end (compiler/selfhost/backend/fx/passes:
-# clean, simplify, gvn, sccp, dse, ifconv, narrow, divide, thread, libcalls, loads), each on its own functions
+# clean, simplify, gvn, sccp, dse, ifconv, narrow, divide, thread, libcalls, loads, tails), each on its own functions
 # of tests/fx/scalar: NAME.fx holds, for every rule of the pass, a
 # function where the rule acts and one where it must not; NAME.expected
 # is what the pass (then dce and clean) makes of them. The verifier and
@@ -23,7 +23,7 @@ if [[ -z "$fx" ]]; then
 fi
 tests=tests/fx/scalar
 total=0
-for name in clean simplify gvn sccp dse ifconv narrow divide thread libcalls loads; do
+for name in clean simplify gvn sccp dse ifconv narrow divide thread libcalls loads tails; do
     [[ -f "$tests/$name.fx" ]] || continue
     "$fx" verify "$tests/$name.fx" > /dev/null || fail "$name.fx is not taken by the verifier"
     "$fx" pass "$name,dce,clean" "$tests/$name.fx" > "$work/$name.out" || fail "$name: $(tail -1 "$work/$name.out")"
@@ -204,10 +204,10 @@ random_count=0
 for seed in 1 2 3 4 5 6 7 8; do
     python3 "$work/functions.py" "$seed" 250 > "$work/random.fx"
     case $((seed % 4)) in
-        0) order=simplify,gvn,sccp,thread,dse,ifconv,narrow,simplify,divide,gvn,sccp,dse,narrow ;;
-        1) order=thread,sccp,ifconv,sccp,gvn,simplify,narrow,dse,ifconv,sccp ;;
-        2) order=narrow,gvn,dse,thread,sccp,simplify,ifconv,simplify,sccp,gvn ;;
-        *) order=ifconv,simplify,sccp,thread,divide,narrow,gvn,sccp,dse,simplify ;;
+        0) order=simplify,gvn,loads,sccp,thread,dse,ifconv,narrow,simplify,divide,gvn,sccp,dse,narrow,tails ;;
+        1) order=thread,tails,sccp,ifconv,sccp,gvn,simplify,narrow,loads,dse,ifconv,sccp ;;
+        2) order=narrow,loads,gvn,dse,thread,sccp,simplify,ifconv,simplify,sccp,tails,gvn ;;
+        *) order=ifconv,simplify,tails,sccp,loads,thread,divide,narrow,gvn,sccp,dse,simplify ;;
     esac
     "$fx" pass "$order" "$work/random.fx" > "$work/random.out" || fail "random functions of seed $seed through $order: $(grep -m 3 -v '^  \|^func\|^b[0-9]*:\|^}' "$work/random.out")"
     random_count=$((random_count + 250))

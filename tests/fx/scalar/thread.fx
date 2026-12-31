@@ -464,3 +464,27 @@ b2:
 b3:
   ret v5
 }
+func @lives sysv (int, int) -> (int) {
+  obj o0 32 align 8 words 0 frame 32
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 0
+  v3: i64 = oaddr o0 + 0
+  objlive o0
+  brif v1, b1, b2
+b1:
+  store.8 v3 + 8, v1 !w
+  v4: i64 = and v1, v0
+  v5: i64 = load.8 v3 + v4*8 + 0 !w
+  br b2
+b2:
+  v6: i64 = phi [b0.1: v2] [b1: v5]
+  objdead o0
+  brif v6, b3, b4
+b3:
+  v7: i64 = load.8 v0 + 0 !w
+  ret v7
+b4:
+  ret v2
+}
