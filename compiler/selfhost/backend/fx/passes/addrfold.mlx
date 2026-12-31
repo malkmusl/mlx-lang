@@ -1,7 +1,204 @@
-// addrfold: address arithmetic into the accesses (Mem.disp, the index) (design 4.11).
+// addrfold: address arithmetic into the accesses (design 4.11). The
+// last pass before selection: a load's or a store's address
 //
-// The foundation's form: the interface every caller compiles against,
-// doing nothing (the simplest thing that is correct). Lane 3 builds it.
+//   add x, const          becomes   x + const       (the displacement)
+//   sub x, const                    x - const
+//   add x, y                        x + y*1         (base and index)
+//   add x, shl y, 0..3              x + y*2^k
+//   index shl y, k / mul y, 2^k     a larger scale, while it stays <= 8
+//   index add y, const              y, the displacement larger
+//   a constant index                the displacement alone
+//
+// as long as the displacement fits 32 bits. An atomic access has no
+// index: it takes the displacement only; a compare-and-exchange and the
+// block operations keep their addresses (the way back to the LIR reads
+// them as they are). The folded `add` stays where others read it (a
+// `lea` then); where nothing does, dce takes it.
+//
+// A sum of two values becomes base and index only where the sum stands
+// in the access's own block: one that was moved in front of a loop
+// stays one value there, not two round the loop.
+//
+// The access gets a memory record of its own (records are not shared
+// after this pass, whatever made them).
 const ir = @import("../ir.mlx")
+const ops = @import("../ops.mlx")
+const importer = @import("../import_lir.mlx")
 
-pub fn run(f: *ir.Func) -> u32 { return 0 }
+const NONE32: u32 = 0xFFFFFFFF
+
+fn spend(s: *ir.Session) -> bool {
+    if s.*.fuel == 0 { return false }
+    s.*.fuel -= 1
+    return true
+}
+
+fn fits(value: i64) -> bool { return value >= -2147483648 && value <= 2147483647 }
+
+// c * 2^scale, for a c that fits 32 bits and a scale of at most 3.
+fn scaled(c: i64, scale: u32) -> i64 {
+    var result = c
+    var k: u32 = 0
+    while k < scale {
+        result = result + result
+        k += 1
+    }
+    return result
+}
+
+// The constant's value as a signed number (ok false: no i64 constant).
+fn constantOf(f: *ir.Func, value: u32, ok: *bool) -> i64 {
+    const n = &f.*.nodes[value]
+    if n.*.op != ops.CONST || n.*.ty != ops.T_I64 {
+        ok.* = false
+        return 0
+    }
+    ok.* = true
+    return @bitCast(i64, ir.constBits(f, value))
+}
+
+// log2 of a constant 1, 2, 4 or 8 (NONE32: another value).
+fn scaleOf(f: *ir.Func, value: u32) -> u32 {
+    var ok = false
+    const c = constantOf(f, value, &ok)
+    if !ok { return NONE32 }
+    if c == 1 { return 0 }
+    if c == 2 { return 1 }
+    if c == 4 { return 2 }
+    if c == 8 { return 3 }
+    return NONE32
+}
+
+// The shift count of `shl y, 0..3` (NONE32: something else).
+fn shiftOf(f: *ir.Func, value: u32) -> u32 {
+    const n = &f.*.nodes[value]
+    if n.*.op != ops.SHL || n.*.ty != ops.T_I64 { return NONE32 }
+    var ok = false
+    const c = constantOf(f, ir.resolve(f, n.*.b), &ok)
+    if !ok || c < 0 || c > 3 { return NONE32 }
+    return @intCast(u32, c)
+}
+
+// One access: its address folded as far as it goes. The folds made.
+fn fold(f: *ir.Func, id: u32) -> u32 {
+    const op = f.*.nodes[id].op
+    const indexed = op == ops.LOAD || op == ops.STORE
+    const aux = f.*.nodes[id].aux
+    var disp = @intCast(i64, f.*.mems[aux].disp)
+    var scale = @intCast(u32, f.*.mems[aux].scale)
+    var base = ir.resolve(f, f.*.nodes[id].a)
+    var index: u32 = NONE32
+    if indexed { index = ir.resolve(f, f.*.nodes[id].b) }
+    const home = f.*.nodes[id].block
+    var folds: u32 = 0
+    var round: u32 = 0
+    while round < 12 {
+        round += 1
+        const b = &f.*.nodes[base]
+        if (b.*.op == ops.ADD || b.*.op == ops.SUB) && b.*.ty == ops.T_I64 {
+            const x = ir.resolve(f, b.*.a)
+            const y = ir.resolve(f, b.*.b)
+            var ok = false
+            var c = constantOf(f, y, &ok)
+            if ok {
+                if fits(c) && b.*.op == ops.SUB { c = 0 - c }
+                if fits(c) && fits(disp + c) {
+                    base = x
+                    disp += c
+                    folds += 1
+                    continue
+                }
+            } else if b.*.op == ops.ADD {
+                c = constantOf(f, x, &ok)
+                if ok && fits(c) && fits(disp + c) {
+                    base = y
+                    disp += c
+                    folds += 1
+                    continue
+                }
+                if indexed && index == NONE32 && b.*.block == home && f.*.nodes[x].ty == ops.T_I64 && f.*.nodes[y].ty == ops.T_I64 {
+                    // (The front end's address sums have the base
+                    // first; of a plain sum the shifted side is the
+                    // index.)
+                    if b.*.flags & importer.ADD_ADDRESS == 0 && shiftOf(f, x) != NONE32 && shiftOf(f, y) == NONE32 {
+                        base = y
+                        index = x
+                    } else {
+                        base = x
+                        index = y
+                    }
+                    scale = 0
+                    folds += 1
+                    continue
+                }
+            }
+        }
+        if index != NONE32 {
+            const n = &f.*.nodes[index]
+            if n.*.op == ops.CONST && n.*.ty == ops.T_I64 {
+                const c = @bitCast(i64, ir.constBits(f, index))
+                if fits(c) && fits(disp + scaled(c, scale)) {
+                    disp += scaled(c, scale)
+                    index = NONE32
+                    scale = 0
+                    folds += 1
+                    continue
+                }
+            } else if n.*.op == ops.SHL && n.*.ty == ops.T_I64 {
+                const k = shiftOf(f, index)
+                if k != NONE32 && scale + k <= 3 {
+                    index = ir.resolve(f, n.*.a)
+                    scale += k
+                    folds += 1
+                    continue
+                }
+            } else if n.*.op == ops.MUL && n.*.ty == ops.T_I64 {
+                const k = scaleOf(f, ir.resolve(f, n.*.b))
+                if k != NONE32 && scale + k <= 3 {
+                    index = ir.resolve(f, n.*.a)
+                    scale += k
+                    folds += 1
+                    continue
+                }
+            } else if n.*.op == ops.ADD && n.*.ty == ops.T_I64 {
+                var ok = false
+                const c = constantOf(f, ir.resolve(f, n.*.b), &ok)
+                if ok && fits(c) && fits(disp + scaled(c, scale)) {
+                    disp += scaled(c, scale)
+                    index = ir.resolve(f, n.*.a)
+                    folds += 1
+                    continue
+                }
+            }
+        }
+        break
+    }
+    if folds == 0 { return 0 }
+    if !spend(f.*.session) { return 0 }
+    const bytes = f.*.mems[aux].bytes
+    const flags = f.*.mems[aux].flags
+    const cls = f.*.mems[aux].cls
+    const record = ir.addMem(f, @intCast(i32, disp), @intCast(u8, scale), bytes, flags, cls)
+    f.*.nodes[id].aux = record
+    f.*.nodes[id].a = base
+    if indexed { f.*.nodes[id].b = index }
+    return folds
+}
+
+pub fn run(f: *ir.Func) -> u32 {
+    var changes: u32 = 0
+    var b: u32 = 0
+    while b < f.*.blockCount {
+        if f.*.blocks[b].flags & ir.B_DEAD == 0 {
+            var at = f.*.blocks[b].first
+            while at != NONE32 {
+                const op = f.*.nodes[at].op
+                if op == ops.LOAD || op == ops.STORE || op == ops.ALOAD || op == ops.ASTORE || op == ops.ARMW { changes += fold(f, at) }
+                at = f.*.nodes[at].next
+            }
+        }
+        b += 1
+    }
+    if changes != 0 { f.*.valid &= ~ir.A_USES }
+    return changes
+}
