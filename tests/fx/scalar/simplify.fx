@@ -75,3 +75,98 @@ b0: ; entry
   v9: i64 = add v8, v7
   ret v9
 }
+func @direct sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = gaddr $1 + 0
+  v3: i64 = call v2 sysv (v0, v1) -> int
+  ret v3
+}
+func @data sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = gaddr $2 + 0
+  v3: i64 = call v2 sysv (v0, v1) -> int
+  ret v3
+}
+func @behind sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = gaddr $1 + 4
+  v3: i64 = call v2 sysv (v0, v1) -> int
+  ret v3
+}
+func @classes sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 1065353216
+  v3: f32 = bitcast v2
+  store.4 v0 + 0, v3 !w
+  v4: i64 = zext32 v1
+  v5: f32 = bitcast v4
+  v6: i64 = const 545460846592
+  v7: i64 = or v1, v6
+  v8: f32 = bitcast v7
+  v9: f32 = fadd v5, v8
+  store.4 v0 + 4, v9 !w
+  v10: f64 = bitcast v1
+  v11: i64 = bitcast v10
+  v12: i64 = const 3
+  v13: f64 = itof v12
+  store.8 v0 + 8, v13 !w
+  v14: i64 = const -96
+  v15: f32 = itof v14
+  store.4 v0 + 16, v15 !w
+  ret v11
+}
+func @rounded sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 16777217
+  v3: f32 = itof v2
+  store.4 v0 + 0, v3 !w
+  v4: f32 = bitcast v1
+  v5: i64 = bitcast v4
+  ret v5
+}
+func @narrowed sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = sext32 v0
+  v3: i64 = zext32 v1
+  v4: i64 = add v2, v3
+  v5: i64 = sext32 v4
+  v6: i64 = const 4294967295
+  v7: i64 = mul v3, v6
+  v8: i64 = zext32 v7
+  v9: i64 = const 5
+  v10: i64 = shl v2, v9
+  v11: i64 = zext8 v10
+  v12: i64 = add v5, v8
+  v13: i64 = xor v12, v11
+  ret v13
+}
+func @wide sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = sext32 v0
+  v3: i64 = zext32 v1
+  v4: i64 = add v2, v3
+  v5: i64 = sext32 v4
+  v6: i64 = shr v2, v3
+  v7: i64 = zext32 v6
+  v8: i64 = zext8 v1
+  v9: i64 = add v2, v8
+  v10: i64 = zext32 v9
+  v11: i64 = xor v4, v5
+  v12: i64 = add v7, v10
+  v13: i64 = xor v11, v12
+  ret v13
+}

@@ -126,3 +126,48 @@ b2:
   v5: i64 = bitcast v4
   ret v5
 }
+func @clamp sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 100
+  v3: i64 = icmp.gt v0, v2
+  brif v3, b1, b2
+b1:
+  br b5
+b2:
+  v4: i64 = const -100
+  v5: i64 = icmp.lt v0, v4
+  brif v5, b3, b4
+b3:
+  br b4
+b4:
+  v6: i64 = phi [b2.1: v0] [b3: v4]
+  br b5
+b5:
+  v7: i64 = phi [b1: v2] [b4: v6]
+  v8: i64 = add v7, v1
+  ret v8
+}
+func @clampload sysv (int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = const 100
+  v3: i64 = icmp.gt v0, v2
+  brif v3, b1, b2
+b1:
+  br b5
+b2:
+  v4: i64 = load.8 v1 + 0 !w
+  v5: i64 = icmp.lt v0, v4
+  brif v5, b3, b4
+b3:
+  br b4
+b4:
+  v6: i64 = phi [b2.1: v0] [b3: v4]
+  br b5
+b5:
+  v7: i64 = phi [b1: v2] [b4: v6]
+  ret v7
+}

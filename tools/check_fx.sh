@@ -100,16 +100,16 @@ cmp -s "$tests/sroa.expected" "$work/sroa.out" || fail "sroa makes otherwise: $(
 "$fx" compare "$tests/sroa.fx" "$work/sroa.out" > "$work/sroa.cmp" || fail "sroa changes what a function does: $(grep different "$work/sroa.cmp")"
 "$fx" pass all "$tests/sroa.fx" > "$work/sroa.all" || fail "the passes on sroa.fx: $(tail -1 "$work/sroa.all")"
 "$fx" compare "$tests/sroa.fx" "$work/sroa.all" > "$work/sroa.cmp" || fail "the passes change what a function of sroa.fx does: $(grep different "$work/sroa.cmp")"
-# Eight come apart whole (no address of a frame object is left);
+# Ten come apart whole (no address of a frame object is left);
 # four stay as they are.
-for name in pair floats word cleared chosen merged union; do
+for name in pair floats word cleared chosen merged union constants value; do
     awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" | grep -q 'oaddr' && fail "sroa: @$name keeps an object"
 done
 awk 'index($0, "func @copied ") == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" | grep -q 'oaddr\|memcpy' && fail "sroa: @copied keeps its object or a memcpy"
 for name in written given indexed straddle; do
     awk -v f="func @$name " 'index($0, f) == 1 {on = 1; next} /^func / {on = 0} on' "$work/sroa.out" | grep -q 'oaddr' || fail "sroa: @$name lost an object it must keep"
 done
-echo "ok   sroa: eight functions' objects come apart (copies of {int,int} and of four floats, a word with a byte written into it, a memcpy from and to memory, a memzero, addresses through select and phi, a float read as an integer) and four stay (written between phi and load, given away, indexed, a word across two)"
+echo "ok   sroa: ten functions' objects come apart (copies of {int,int} and of four floats, a word with a byte written into it, a memcpy from and to memory, a memzero, addresses through select and phi, a float read as an integer, two floats written by one 64-bit constant and by one 64-bit value) and four stay (written between phi and load, given away, indexed, a word across two)"
 
 "$fx" pass forward,dce,clean "$tests/forward.fx" > "$work/forward.out" || fail "forward: $(tail -1 "$work/forward.out")"
 cmp -s "$tests/forward.expected" "$work/forward.out" || fail "forward makes otherwise: $(diff "$tests/forward.expected" "$work/forward.out" | head -8)"

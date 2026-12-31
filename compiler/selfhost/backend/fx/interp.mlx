@@ -17,13 +17,15 @@
 // by zero or INT_MIN / -1, a `trap`) end a run with the trace so far.
 //
 // Not run (status UNSUPPORTED, so nothing is concluded): 32-bit values
-// (`i32`, trunc/zext/sext), vectors, checked arithmetic, mulh, clz/ctz,
+// (`i32`, trunc/zext/sext), vectors, checked arithmetic, clz/ctz,
 // bswap, and the float operations the first compiler of the bootstrap
-// has no builtin for (fsqrt, fround, the conversions between integers
-// and floats). The lane that first needs one adds its rule here, in
-// what mlx0 compiles.
+// has no builtin for (fsqrt, fround, the conversions with unsigned
+// integers; those with signed ones are written out below, but for an
+// integer beyond 2^53 to an f32). The lane that first needs one adds its
+// rule here, in what mlx0 compiles.
 const ir = @import("./ir.mlx")
 const ops = @import("./ops.mlx")
+const client = @import("./client.mlx")
 
 const NONE32: u32 = 0xFFFFFFFF
 
@@ -87,12 +89,21 @@ inline fn mix(a: u64, b: u64) -> u64 {
 }
 
 // The object a word (or a value taken for an address) lies in; NONE32
-// for the world and the symbols.
+// for the world and the symbols. An object's address plus an unknown
+// number (what a call brought) is no address of an object, whichever
+// one's region it falls into: beyond its bytes and a page on both sides
+// there is nothing of it. (A place in the caller's or the client's
+// frame, whose bytes nobody says, has its whole region.)
 fn objectOf(m: *Machine, address: u64) -> u32 {
     if address < OBJECT_BASE { return NONE32 }
     const index = (address - OBJECT_BASE) >> REGION_SHIFT
-    if index < @intCast(u64, m.*.f.*.objectCount) { return @intCast(u32, index) }
-    return NONE32
+    if index >= @intCast(u64, m.*.f.*.objectCount) { return NONE32 }
+    const object = &m.*.f.*.objects[@intCast(usize, index)]
+    if object.*.flags & (ir.O_PINNED | ir.O_INCOMING) == 0 {
+        const from_page = address -% (OBJECT_BASE +% (index << REGION_SHIFT) +% REGION_MIDDLE) +% 4096
+        if from_page > @intCast(u64, object.*.bytes) + 8192 { return NONE32 }
+    }
+    return @intCast(u32, index)
 }
 
 fn slot(m: *Machine, word: u64) -> usize {
@@ -265,6 +276,41 @@ fn floatBinary(m: *Machine, n: *ir.Node) -> u64 {
     return bits64(a / b)
 }
 
+// The high 64 bits of the 128-bit product.
+fn highHalf(a: u64, b: u64, signed: bool) -> u64 {
+    const al = a & 0xFFFFFFFF
+    const ah = a >> 32
+    const bl = b & 0xFFFFFFFF
+    const bh = b >> 32
+    const middle = ah * bl + ((al * bl) >> 32)
+    const carried = al * bh + (middle & 0xFFFFFFFF)
+    var high = ah * bh + (middle >> 32) + (carried >> 32)
+    // (A negative factor read as unsigned is 2^64 too large.)
+    if signed && a >> 63 != 0 { high = high -% b }
+    if signed && b >> 63 != 0 { high = high -% a }
+    return high
+}
+
+// The signed integer as an f64, rounded once: both halves are exact as
+// the low bits of 2^52 and 2^52 + 2^31, the addition rounds.
+fn doubleOf(value: u64) -> f64 {
+    const low = @bitCast(f64, 0x4330000000000000 | (value & 0xFFFFFFFF)) - @bitCast(f64, @intCast(u64, 0x4330000000000000))
+    const high = @bitCast(f64, 0x4330000000000000 | ((value >> 32) ^ 0x80000000)) - @bitCast(f64, @intCast(u64, 0x4330000080000000))
+    return high * @bitCast(f64, @intCast(u64, 0x41F0000000000000)) + low
+}
+
+// The float cut to a signed integer (cvttsd2si: what no i64 holds, and a
+// NaN, is INT_MIN).
+fn integerOf(x: f64) -> u64 {
+    const bits = bits64(x)
+    const exponent = (bits >> 52) & 0x7FF
+    if exponent < 1023 { return 0 }
+    if exponent >= 1023 + 63 { return 0x8000000000000000 }
+    const digits = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000
+    const cut = if exponent >= 1075 { digits << @intCast(u6, exponent - 1075) } else { digits >> @intCast(u6, 1075 - exponent) }
+    return if bits >> 63 != 0 { 0 -% cut } else { cut }
+}
+
 fn compare(predicate: u8, a: u64, b: u64) -> u64 {
     const x = @bitCast(i64, a)
     const y = @bitCast(i64, b)
@@ -281,15 +327,33 @@ fn compareFloat(predicate: u8, a: f64, b: f64) -> u64 {
     return if r { 1 } else { 0 }
 }
 
-fn nameHash(f: *ir.Func, sym: u32) -> u64 {
+fn textHash(name: [*]const u8, length: usize) -> u64 {
     var h: u64 = 0x1234
-    const record = &f.*.syms[sym]
-    var k: u32 = 0
-    while k < record.*.length {
-        h = mix(h, @intCast(u64, record.*.name[k]))
+    var k: usize = 0
+    while k < length {
+        h = mix(h, @intCast(u64, name[k]))
         k += 1
     }
     return h
+}
+
+fn nameHash(f: *ir.Func, sym: u32) -> u64 { return textHash(f.*.syms[sym].name, @intCast(usize, f.*.syms[sym].length)) }
+
+// What a call through the address `value` calls: a function whose
+// address that is, by its name, as a direct call of it is (simplify
+// makes the one the other).
+fn calleeHash(m: *Machine, value: u64) -> u64 {
+    const f = m.*.f
+    if value >= SYM_BASE +% REGION_MIDDLE && (value -% SYM_BASE -% REGION_MIDDLE) & 0xFFFFFFF == 0 {
+        const sym = (value -% SYM_BASE -% REGION_MIDDLE) >> REGION_SHIFT
+        if sym < @intCast(u64, f.*.symCount) {
+            const record = &f.*.syms[@intCast(usize, sym)]
+            if record.*.kind == ir.SYM_FUNC { return nameHash(f, @intCast(u32, sym)) }
+            var target: client.FunctionRef = undefined
+            if m.*.s.*.client.function(m.*.s.*.client.context, record.*.client, &target) { return textHash(target.name, target.length) }
+        }
+    }
+    return mix(0xCA11, value)
 }
 
 // A call the model cannot run: the trace takes what the callee sees,
@@ -374,6 +438,8 @@ fn step(m: *Machine, id: u32) -> void {
             return
         }
         r = if op == ops.UDIV { val(m, n.*.a) / b } else { val(m, n.*.a) % b }
+    } else if op == ops.MULHU || op == ops.MULHS {
+        r = highHalf(val(m, n.*.a), val(m, n.*.b), op == ops.MULHS)
     } else if op == ops.POPCNT {
         var x = val(m, n.*.a)
         while x != 0 {
@@ -401,6 +467,10 @@ fn step(m: *Machine, id: u32) -> void {
         r = compareFloat(n.*.flags, floatOf(m, n.*.a), floatOf(m, n.*.b))
     } else if op == ops.FADD || op == ops.FSUB || op == ops.FMUL || op == ops.FDIV {
         r = floatBinary(m, n)
+    } else if op == ops.ITOF && (n.*.ty == ops.T_F64 || val(m, n.*.a) +% 0x20000000000000 <= 0x40000000000000) {
+        r = if n.*.ty == ops.T_F64 { bits64(doubleOf(val(m, n.*.a))) } else { bits32(@floatCast(f32, doubleOf(val(m, n.*.a)))) }
+    } else if op == ops.FTOI {
+        r = integerOf(floatOf(m, n.*.a))
     } else if op == ops.FEXT {
         r = bits64(@floatCast(f64, f32of(val(m, n.*.a))))
     } else if op == ops.FTRUNC {
@@ -448,7 +518,7 @@ fn step(m: *Machine, id: u32) -> void {
         return
     } else if op == ops.CALL {
         const record = &f.*.calls[n.*.aux]
-        var identity: u64 = if record.*.sym == NONE32 { mix(0xCA11, val(m, n.*.a)) } else { nameHash(f, record.*.sym) }
+        var identity: u64 = if record.*.sym == NONE32 { calleeHash(m, val(m, n.*.a)) } else { nameHash(f, record.*.sym) }
         var k: u32 = 0
         while k < record.*.argCount {
             identity = mix(identity, val(m, f.*.lists[record.*.args + k]))
