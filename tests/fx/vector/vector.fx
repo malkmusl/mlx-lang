@@ -719,3 +719,207 @@ b0: ; entry
   v7: i64 = or v4, v6
   ret v7
 }
+func @knownfloats sysv (int, int, f32, f32) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: f32 = param float 0
+  v3: f32 = param float 1
+  v4: f32 = load.4 v1 + 0 !w
+  v5: f32 = load.4 v1 + 4 !w
+  v6: f32 = load.4 v1 + 8 !w
+  v7: f32 = load.4 v1 + 12 !w
+  v8: i64 = bitcast v2
+  v9: i64 = const 2147483648
+  v10: i64 = xor v8, v9
+  v11: f32 = bitcast v10
+  v12: f32 = const 0x3f800000
+  v13: f32 = fmul v4, v2
+  v14: f32 = fmul v5, v11
+  v15: f32 = fmul v6, v3
+  v16: f32 = fmul v7, v12
+  store.4 v0 + 0, v13 !w
+  store.4 v0 + 4, v14 !w
+  store.4 v0 + 8, v15 !w
+  store.4 v0 + 12, v16 !w
+  ret
+}
+func @floatandint sysv (int, f32, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: f32 = param float 0
+  v2: i64 = param int 1
+  store.4 v0 + 0, v1 !w
+  store.4 v0 + 4, v2 !w
+  v3: i64 = const 7
+  store.4 v0 + 8, v3 !w
+  v4: i64 = const 0
+  store.4 v0 + 12, v4 !w
+  ret
+}
+func @filledanew sysv (int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: v128 = load.16 v1 + 0 !w
+  v4: i64 = const 0
+  v5: i64 = const 1
+  v6: i64 = const 4
+  br b1
+b1:
+  v7: v128 = phi [b0: v3] [b1: v15]
+  v8: i64 = phi [b0: v4] [b1: v18]
+  v9: i64 = load.4 v1 + 4 !w
+  v10: i64 = add v9, v2
+  v11: i64 = xor v9, v8
+  v12: v128 = vinsert v7, v10, 0, 4
+  v13: v128 = vinsert v12, v11, 1, 4
+  v14: v128 = vinsert v13, v2, 2, 4
+  v15: v128 = vinsert v14, v8, 3, 4
+  v16: v128 = vop paddd v15, v15
+  store.16 v0 + 0, v16 !w
+  v18: i64 = add v8, v5
+  v19: i64 = icmp.lt v18, v6
+  brif v19, b1, b2
+b2:
+  ret
+}
+func @onelaneleft sysv (int, int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: v128 = load.16 v1 + 0 !w
+  v4: i64 = const 0
+  v5: i64 = const 1
+  v6: i64 = const 4
+  br b1
+b1:
+  v7: v128 = phi [b0: v3] [b1: v13]
+  v8: i64 = phi [b0: v4] [b1: v15]
+  v9: i64 = add v8, v2
+  v10: v128 = vop paddd v7, v7
+  v11: v128 = vinsert v10, v9, 0, 4
+  v12: v128 = vinsert v11, v2, 1, 4
+  v13: v128 = vinsert v12, v8, 3, 4
+  store.16 v0 + 0, v13 !w
+  v15: i64 = add v8, v5
+  v16: i64 = icmp.lt v15, v6
+  brif v16, b1, b2
+b2:
+  ret
+}
+func @highhalfunread sysv (int, int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: v128 = load.16 v0 + 0 !w
+  v4: v128 = load.16 v1 + 0 !w
+  v5: v128 = vinsert v3, v2, 1, 8
+  v6: v128 = vop paddd v5, v4
+  v7: v128 = vop punpcklbw v6, v4
+  v8: i64 = vextract v7, 1, 8
+  ret v8
+}
+func @highhalfread sysv (int, int, int) -> (int) {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: i64 = param int 2
+  v3: v128 = load.16 v0 + 0 !w
+  v4: v128 = load.16 v1 + 0 !w
+  v5: v128 = vinsert v3, v2, 1, 8
+  v6: v128 = vop paddd v5, v4
+  v7: v128 = vop shufps.228 v4, v6
+  v8: i64 = vextract v7, 1, 8
+  ret v8
+}
+func @asitwas sysv (int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: v128 = load.16 v1 + 0 !w
+  v3: v128 = vop paddd v2, v2
+  v4: i64 = vextract v3, 0, 8
+  v5: i64 = vextract v3, 1, 8
+  v6: v128 = vconst 0x0 0x0
+  v7: v128 = vinsert v6, v4, 0, 8
+  v8: v128 = vinsert v6, v5, 0, 8
+  v9: v128 = vop punpcklqdq v7, v8
+  v10: v128 = vop pxor v9, v2
+  store.16 v0 + 0, v10 !w
+  ret
+}
+func @otherwayround sysv (int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: v128 = load.16 v1 + 0 !w
+  v3: v128 = vop paddd v2, v2
+  v4: i64 = vextract v3, 0, 8
+  v5: i64 = vextract v3, 1, 8
+  v6: v128 = vconst 0x0 0x0
+  v7: v128 = vinsert v6, v4, 0, 8
+  v8: v128 = vinsert v6, v5, 0, 8
+  v9: v128 = vop punpcklqdq v8, v7
+  v10: v128 = vop pxor v9, v2
+  store.16 v0 + 0, v10 !w
+  ret
+}
+func @maskedtofloat sysv (int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: v128 = load.16 v1 + 0 !w
+  v3: v128 = vconst 0xff000000ff 0xff000000ff
+  v4: v128 = vop pand v2, v3
+  v5: i64 = vextract v4, 0, 4
+  v6: i64 = vextract v4, 1, 4
+  v7: i64 = vextract v4, 2, 4
+  v8: i64 = vextract v4, 3, 4
+  v9: f32 = itof v5
+  v10: f32 = itof v6
+  v11: f32 = itof v7
+  v12: f32 = itof v8
+  store.4 v0 + 0, v9 !w
+  store.4 v0 + 4, v10 !w
+  store.4 v0 + 8, v11 !w
+  store.4 v0 + 12, v12 !w
+  ret
+}
+func @wordstofloat sysv (int, int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = param int 1
+  v2: v128 = load.16 v1 + 0 !w
+  v3: v128 = vconst 0xff000000ff 0xffffffff000000ff
+  v4: v128 = vop pand v2, v3
+  v5: i64 = vextract v4, 0, 4
+  v6: i64 = vextract v4, 1, 4
+  v7: i64 = vextract v4, 2, 4
+  v8: i64 = vextract v4, 3, 4
+  v9: f32 = itof v5
+  v10: f32 = itof v6
+  v11: f32 = itof v7
+  v12: f32 = itof v8
+  store.4 v0 + 0, v9 !w
+  store.4 v0 + 4, v10 !w
+  store.4 v0 + 8, v11 !w
+  store.4 v0 + 12, v12 !w
+  ret
+}
+func @changeplaces sysv (int) -> () {
+b0: ; entry
+  v0: i64 = param int 0
+  v1: i64 = load.8 v0 + 0 !w
+  v2: i64 = load.8 v0 + 8 !w
+  v3: i64 = load.8 v0 + 32 !w
+  v4: i64 = load.8 v0 + 40 !w
+  store.8 v0 + 0, v3 !w
+  store.8 v0 + 8, v4 !w
+  store.8 v0 + 32, v1 !w
+  store.8 v0 + 40, v2 !w
+  ret
+}

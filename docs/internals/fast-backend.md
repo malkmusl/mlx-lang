@@ -405,7 +405,14 @@ operand when the second is a NaN). Everything is plain x86-64.
   `G_CONSTANT`: 4, 8 or 16 bytes, each value once in the program): as
   the memory operand of the packed operation that alone reads it, else
   as one load the allocator may repeat instead of a spill. The load
-  stands with the reader unless the reader is in a deeper loop.
+  stands with the reader unless the reader is in a deeper loop. With
+  more than eight vector constants (`manyConstants`) none is taken out of
+  a loop: each is read where it is used, as the operand of the operation
+  where that can be, and the registers hold the values.
+- **Signs.** A float whose sign bit is turned, cleared or set through
+  its bits (`-x`, `fabs`, `copysign` of a constant) is one `xorps`,
+  `andps` or `orps` with a constant, and a row of such floats is put
+  together from floats, not from words through the integer registers.
 - `passes/vector.mlx` holds three passes. `vector` puts a row of
   sixteen bytes that was taken apart lane by lane together again and
   drops moves of lanes that change nothing; it runs in the summaries too,
@@ -430,6 +437,20 @@ operand when the second is a NaN). Everything is plain x86-64.
   the others are not cleared there, as an operation on packed floats does
   not care what the unread lanes hold (it may set the exception flags for
   them, as clang's and g++'s code does).
+- **The bytes somebody reads.** Before its other rules `vector` asks
+  which bytes of every value of 128 bits have a reader (`unread`: from
+  the readers back to the values, over phis, until nothing changes). An
+  operand none of whose bytes is read becomes zeros, a lane put in that
+  nobody takes out is not put in. A vector filled lane by lane in a loop
+  is thus no longer carried around from turn to turn, and the operation
+  that starts from it waits for nothing. An integer lane that is known
+  not to be negative (a masked or shifted vector) is converted to a float
+  as a row like a signed one. A vector taken apart into its two words and
+  put together again is that vector.
+- **Who reads a value** is kept up to date from row to row (`settle`:
+  what was made, what went, what was forwarded), not counted anew: a
+  function of a hundred thousand nodes has hundreds of rows. With
+  `MLX_FX_VERIFY=2` the kept counts are compared with a count anew.
 - A row is made when what it costs is less than the scalars that die
   with it; a scalar somebody else still reads is not counted as saved. The
   seeds may move together only when nothing between them may read or
@@ -438,10 +459,12 @@ operand when the second is a NaN). Everything is plain x86-64.
   for them.
 
 `tools/check_fx_vector.sh` runs `tests/fx/vector` and random rows of
-lanes through the passes; `compiler/cc/tests/vectorrows.c` is the C
-program for wide values over calls, in loops, beyond sixteen at a time,
-and for the rows that must stay as they are written, `pairs.c` the one
-for structs of two and four fields and merged stores.
+lanes and random operations on 128-bit values through the passes;
+`compiler/cc/tests/vectorrows.c` is the C program for wide values over
+calls, in loops, beyond sixteen at a time, and for the rows that must
+stay as they are written, `pairs.c` the one for structs of two and four
+fields and merged stores, `vectorlanes.c` for vectors read and written
+lane by lane, `flippedfloats.c` for signs.
 
 Not built: reductions (a row added up), rows over more than one block, anything beyond SSE2.
 

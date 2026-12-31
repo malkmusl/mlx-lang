@@ -7,7 +7,8 @@
 # comparison run after every pass, the result is compared with the input
 # once more as a whole. Then random rows of lanes (loads of 1 to 8 bytes,
 # integer and float operations lane by lane, now and then an unlike one,
-# words put together and taken apart by shifts) go the same way.
+# words put together and taken apart by shifts) go the same way, and
+# random functions over values of 128 bits (values.py).
 #
 #   tools/check_fx_vector.sh [MLX-FX [RANDOM-FUNCTIONS]]
 set -euo pipefail
@@ -45,7 +46,12 @@ while (( (seed - 1) * 200 < random )); do
     "$fx" compare "$work/random.fx" "$work/random.out" > "$work/random.cmp" || fail "slp changes random functions $seed: $(grep different "$work/random.cmp" | head -3)"
     ! grep -q undecided "$work/random.cmp" || fail "random functions $seed are not decided: $(grep undecided "$work/random.cmp" | head -1)"
     packed=$((packed + $(grep -c 'store\.16' "$work/random.out" || true)))
+    python3 -I "$tests/values.py" "$seed" 200 > "$work/values.fx"
+    for pass in vector slp; do
+        "$fx" pass "$pass,dce,clean" "$work/values.fx" > "$work/values.out" || fail "$pass, random values $seed: $(tail -1 "$work/values.out")"
+        "$fx" compare "$work/values.fx" "$work/values.out" > "$work/values.cmp" || fail "$pass changes random values $seed: $(grep different "$work/values.cmp" | head -3)"
+    done
     seed=$((seed + 1))
 done
 (( packed * 2 >= random )) || fail "only $packed rows of $random random functions were packed"
-echo "fx vector: $total functions under the passes, $(( (seed - 1) * 200 )) random ones ($packed rows packed)"
+echo "fx vector: $total functions under the passes, $(( (seed - 1) * 200 )) random ones ($packed rows packed) and as many over 128-bit values"

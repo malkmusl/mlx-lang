@@ -116,6 +116,7 @@ const Sel = struct {
     poolBits: [*]u64
     poolHigh: [*]u64
     poolCap: u32
+    many: bool
     // Per label: its machine block. A label below Func.blockCount is
     // that block's.
     labels: [*]u32
@@ -226,10 +227,40 @@ fn isLazy(op: u16) -> bool { return op == ops.CONST || op == ops.OADDR || op == 
 
 // Whether the 128-bit constant is made where it is read: it is one load,
 // or one instruction without any, and what reads it runs no more often
-// than its own block. (One a loop reads stays in a register around it.)
+// than its own block. (One a loop reads stays in a register around it,
+// unless there are more of them than registers: `many`.)
 fn readInPlace(x: *Sel, id: u32) -> bool {
     const f = x.*.f
-    return f.*.nodes[id].op == ops.VCONST && x.*.s.*.config.constants && f.*.blocks[x.*.cur].depth <= f.*.blocks[f.*.nodes[id].block].depth
+    return f.*.nodes[id].op == ops.VCONST && x.*.s.*.config.constants && (x.*.many || f.*.blocks[x.*.cur].depth <= f.*.blocks[f.*.nodes[id].block].depth)
+}
+
+const MANY_CONSTANTS: u32 = 8
+
+// Whether more constants of 128 bits stand outside the loops that read
+// them than can stay in registers.
+fn manyConstants(f: *ir.Func, u: *uses.Uses) -> bool {
+    var count: u32 = 0
+    var r: u32 = 0
+    while r < f.*.rpoCount {
+        const b = f.*.rpoOrder[r]
+        r += 1
+        var at = f.*.blocks[b].first
+        while at != NONE32 {
+            if f.*.nodes[at].op == ops.VCONST {
+                const readers = uses.count(u, at)
+                var k: u32 = 0
+                while k < readers {
+                    const into = f.*.nodes[uses.at(u, at, k)].block
+                    k += 1
+                    if into == NONE32 || f.*.blocks[into].depth <= f.*.blocks[b].depth { continue }
+                    count += 1
+                    k = readers
+                }
+            }
+            at = f.*.nodes[at].next
+        }
+    }
+    return count > MANY_CONSTANTS
 }
 
 // The number of a float constant in MFunc.globals (NONE32: the client
@@ -1120,13 +1151,52 @@ fn vop(x: *Sel, id: u32) -> void {
 fn constantOperand(x: *Sel, kind: u32, value: u32) -> u32 {
     const f = x.*.f
     const id = ir.resolve(f, value)
-    if x.*.counting || !readInPlace(x, id) || uses.count(x.*.u, id) != 1 { return NONE32 }
+    if x.*.counting || !readInPlace(x, id) || (uses.count(x.*.u, id) != 1 && !x.*.many) { return NONE32 }
     const code = vops.code(kind)
     if vops.map(kind) == 0 && (code == 0x10 || code == 0x12 || code == 0x16) { return NONE32 }
     const low = ir.constLow(f, id)
     const high = ir.constHigh(f, id)
     if (low == 0 && high == 0) || (low == 0xFFFFFFFFFFFFFFFF && high == low) { return NONE32 }
     return pool(x, low, high, 16)
+}
+
+// A float whose bits another float's are but for a constant (its sign
+// turned, cleared or set): the operation on the register it is in, with
+// the constant from memory, not a way through integers. 0: no such one.
+fn flipOf(f: *ir.Func, u: *uses.Uses, id: u32) -> u32 {
+    const n = &f.*.nodes[id]
+    if n.*.op != ops.BITCAST || !ops.isFloat(n.*.ty) { return 0 }
+    const word = ir.resolve(f, n.*.a)
+    const w = &f.*.nodes[word]
+    if (w.*.op != ops.XOR && w.*.op != ops.AND && w.*.op != ops.OR) || uses.count(u, word) != 1 { return 0 }
+    const from = &f.*.nodes[ir.resolve(f, w.*.a)]
+    if from.*.op != ops.BITCAST || f.*.nodes[ir.resolve(f, w.*.b)].op != ops.CONST || f.*.nodes[ir.resolve(f, from.*.a)].ty != n.*.ty { return 0 }
+    if w.*.op == ops.XOR { return vops.XORPS }
+    return if w.*.op == ops.AND { vops.ANDPS } else { vops.ORPS }
+}
+
+fn flip(x: *Sel, id: u32, kind: u32) -> void {
+    const f = x.*.f
+    const n = &f.*.nodes[id]
+    const w = &f.*.nodes[ir.resolve(f, n.*.a)]
+    const from = reg(x, f.*.nodes[ir.resolve(f, w.*.a)].a)
+    if x.*.counting { return }
+    var bits = ir.constBits(f, ir.resolve(f, w.*.b))
+    if n.*.ty == ops.T_F32 { bits &= 0xFFFFFFFF }
+    const v = vregFor(x, id)
+    const place = pool(x, bits, 0, 16)
+    if place == NONE32 {
+        const mask = newOf(x, ops.T_V128)
+        vectorConstant(x, mask, bits, 0)
+        move(x, v, from)
+        packedOp(x, v, mask, kind)
+        return
+    }
+    move(x, v, from)
+    ins(x, insts.PACKED, 16, 0)
+    useDef(x, v)
+    constantPlace(x, place)
+    imm(x, kind)
 }
 
 // The moves of a copy or a zeroing word by word, the widest first.
@@ -1617,6 +1687,8 @@ fn sel(x: *Sel, id: u32) -> void {
         defFixed(x, result, regs.RAX)
         useFixed(x, from, regs.XMM0)
         if !x.*.counting { move(x, vregFor(x, id), result) }
+    } else if op == ops.BITCAST && x.*.poolCap != 0 && flipOf(f, x.*.u, id) != 0 {
+        flip(x, id, flipOf(f, x.*.u, id))
     } else if op == ops.BITCAST {
         const source = node(x, n.*.a)
         const from = reg(x, n.*.a)
@@ -1990,14 +2062,14 @@ fn finish(x: *Sel) -> void {
 
 // How many constants the function can ask the client for. (One of 128
 // bits read with 4 or 8 bytes in one place and 16 in another is two.)
-fn floatConstants(f: *ir.Func) -> u32 {
+fn floatConstants(f: *ir.Func, u: *uses.Uses) -> u32 {
     var count: u32 = 0
     var r: u32 = 0
     while r < f.*.rpoCount {
         var at = f.*.blocks[f.*.rpoOrder[r]].first
         while at != NONE32 {
             const n = &f.*.nodes[at]
-            if n.*.op == ops.CONST && ops.isFloat(n.*.ty) { count += 1 } else if n.*.op == ops.VCONST { count += 2 }
+            if n.*.op == ops.CONST && ops.isFloat(n.*.ty) { count += 1 } else if n.*.op == ops.VCONST { count += 2 } else if flipOf(f, u, at) != 0 { count += 1 }
             at = n.*.next
         }
         r += 1
@@ -2026,7 +2098,8 @@ pub fn select(f: *ir.Func, s: *ir.Session) -> *mir.MFunc {
     }
     x.*.u = uses.build(f)
     x.*.poolCount = 0
-    x.*.poolCap = if s.*.config.constants { floatConstants(f) } else { 0 }
+    x.*.many = s.*.config.constants && manyConstants(f, x.*.u)
+    x.*.poolCap = if s.*.config.constants { floatConstants(f, x.*.u) } else { 0 }
     const nodes = @intCast(usize, f.*.nodeCount) + 1
     x.*.labelCap = f.*.blockCount + 16
     unsafe {
