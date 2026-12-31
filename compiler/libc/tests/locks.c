@@ -13,6 +13,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdio_ext.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -351,6 +352,34 @@ static void forks(void) {
     for (int i = 0; i < 6; i++) pthread_join(t[i], 0);
 }
 
+// A stream another thread is in the middle of changing when the process
+// forks: the child's is whole, to write to, to close and at the exit.
+// (glibc's is not, and with one thread its fclose fails after these too.)
+static FILE *torn;
+static void *changes(void *given) {
+    while (forking) {
+        for (int i = 0; i < 50; i++) { putc('x', torn); __fpurge(torn); ungetc('y', torn); __fpurge(torn); }
+        setvbuf(torn, 0, _IONBF, 0); setvbuf(torn, 0, _IOFBF, 4096);
+    }
+    return given;
+}
+static void half_changed(void) {
+    pthread_t t; forking = 1; torn = fopen("/dev/null", "r+"); if (!torn) bad("/dev/null", errno, 0);
+    pthread_create(&t, 0, changes, 0);
+    for (int i = 0; i < 1000; i++) {
+        int status = 0; pid_t child = fork();
+        if (child == 0) {
+            alarm(20);
+            if (i % 3 == 0) exit(0);
+            if (i % 3 == 1) ungetc('z', torn);
+            if (putc('x', torn) != 'x' || fflush(torn) || fclose(torn)) _exit(12);
+            exit(0);
+        }
+        if (waitpid(child, &status, 0) != child || status) bad("a child's half changed stream", i, status);
+    }
+    forking = 0; pthread_join(t, 0); fclose(torn);
+}
+
 // A signal's handler that forks, where the program was in the middle of
 // malloc, of a stream or of the environment: with one thread it may.
 static volatile sig_atomic_t branches, lost;
@@ -411,6 +440,7 @@ int main(void) {
     }
     if (mlxlibc_version) between_rounds();
     forks();
+    if (mlxlibc_version) half_changed();
     lines();
 
     for (int i = 0; i < 100; i++) if (pthread_key_create(&keys[i], i == 3 ? destroy : 0)) bad("pthread_key_create", i, 0);
