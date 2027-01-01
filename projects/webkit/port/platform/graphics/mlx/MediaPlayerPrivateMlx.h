@@ -177,6 +177,9 @@ private:
     void paint(GraphicsContext&, const FloatRect&) final;
     DestinationColorSpace colorSpace() final;
     bool supportsAcceleratedRendering() const final { return true; }
+    // (The element's: the embedder's chrome client shows it, as any other
+    // element, over the whole window.)
+    bool supportsFullscreen() const final { return true; }
     MediaPlayer::MovieLoadType movieLoadType() const final { return m_mediaSource ? MediaPlayer::MovieLoadType::StoredStream : MediaPlayer::MovieLoadType::Download; }
     String engineDescription() const final { return "Mlx"_s; }
     bool ended() const final { return m_ended; }

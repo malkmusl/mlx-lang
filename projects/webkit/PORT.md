@@ -777,13 +777,22 @@ nobody sees timers once a second and CSS animations at rest. Compared
 with Epiphany (WebKitGTK 2.52) by a page that asks some 180 such
 questions, what still differs: no service workers, Cache API, shared
 workers, notifications, `navigator.clipboard`, geolocation, media
-devices, wake lock, `OffscreenCanvas`, WebCodecs, Web Audio, element
-fullscreen and PDF viewer (each needs a part of the embedder or of the
+devices, wake lock, `OffscreenCanvas`, WebCodecs, Web Audio and PDF
+viewer (each needs a part of the embedder or of the
 port that is not there), and VP8, VP9, Opus, Vorbis, FLAC and MP3 do not
 play where H.264, H.265 and AAC do; Voyager answers a mouse and no touch
 events, Epiphany on a seat without a pointer the opposite.
 tools/check_voyager.sh's part 29 (projects/voyager/tests/features.html)
 holds what is switched on.
+
+An element over the whole window (`element.requestFullscreen`) is WebCore's
+DocumentFullscreen with Voyager's chrome client: `enterFullScreenForElement`
+keeps the promise's handlers in the tab, the window takes its toolbar away
+and asks the compositor for the screen, and its answer
+(`engineSetFullscreen`, after the page's new size) runs them in WebKit2's
+order: `willEnterFullscreen`, the promise, the event. A `<video>`'s own way
+(`enterVideoFullscreenForVideoElement`) is turned into the same request.
+Nothing waits for a window that does not answer longer than a second.
 
 What lazy loading costs here: pictures arrive while the page is
 scrolled, not before, and the one observer of all waiting pictures (258

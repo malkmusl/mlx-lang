@@ -76,6 +76,10 @@ void MlxChromeClient::configure(Settings& settings)
     // have them.
     settings.setNeedsSiteSpecificQuirks(true);
     settings.setTextAreasAreResizable(true);
+    // element.requestFullscreen (document.fullscreenEnabled), where the
+    // embedder's client shows an element so (supportsFullScreenForElement;
+    // this one does not).
+    settings.setFullScreenEnabled(true);
     // A page nobody sees: its timers at most once a second, its CSS
     // animations at rest.
     settings.setHiddenPageDOMTimerThrottlingEnabled(true);

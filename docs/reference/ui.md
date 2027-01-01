@@ -285,7 +285,7 @@ key holds in the keymap's layout in use, Right Alt Alt on US and AltGr
 on most others, Caps Lock Control under ctrl:nocaps), `wheelPixels`,
 `showKeyboard`/`hideKeyboard`, `home` (where its files are),
 `environmentValue`, `log`; what only a desktop has (`setTitle`,
-`setBlur`, `setFullscreen` after `open`, `acceptDrops`, `startDrag`)
+`setBlur`, `setFullscreen` after `open`, `showPointer`, `acceptDrops`, `startDrag`)
 does nothing on a phone.
 
 The system clipboard goes through the host too. An app sets it with

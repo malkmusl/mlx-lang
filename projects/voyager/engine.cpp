@@ -42,9 +42,11 @@
 #include "Chrome.h"
 #include "DeprecatedGlobalSettings.h"
 #include "Document.h"
+#include "DocumentFullscreen.h"
 #include "DocumentLoader.h"
 #include "Element.h"
 #include "HTMLElement.h"
+#include "HTMLVideoElement.h"
 #include "FrameSelection.h"
 #include "HitTestResult.h"
 #include "HitTestRequest.h"
@@ -79,6 +81,7 @@
 #include "ScrollingCoordinator.h"
 #include "ScrollingCoordinatorTypes.h"
 #include "Settings.h"
+#include "UserGestureIndicator.h"
 #include "CommonAtomStrings.h"
 #include "port/MlxWebPort.h"
 #include "port/embed/MlxFrameLoaderClient.h"
@@ -242,6 +245,13 @@ struct VoyagerEngine {
     // compositors' frames, input takes its wheel. detach: both have ended.
     void (*attach)(Engine*, uintptr_t link);
     void (*detach)(Engine*);
+    // Whether the tab's page is to have the whole window now (an element of
+    // it was asked to be shown so, element.requestFullscreen): 1, else 0.
+    int (*fullscreen)(Engine*, int tab);
+    // The window has the tab's page so (ON), or has it beside its toolbar
+    // again: what the page waits for. ON 0 while the page still is so: the
+    // user left it (Escape, another tab).
+    void (*setFullscreen)(Engine*, int tab, int on);
 };
 
 // The messages of the window's thread as libvoyager.so's exports hand
@@ -351,6 +361,17 @@ private:
         if (m_host)
             m_host->attachViewOverlayGraphicsLayer(layer);
     }
+    // An element shown over the whole window: the window is told (the
+    // engine's fullscreen) and answers once it is so (engineSetFullscreen).
+    bool supportsFullScreenForElement(const Element&, bool) final { return true; }
+    void enterFullScreenForElement(Element&, HTMLMediaElementEnums::VideoFullscreenMode, CompletionHandler<void(ExceptionOr<void>)>&&, CompletionHandler<bool(bool)>&&) final;
+    void exitFullScreenForElement(Element*, CompletionHandler<void()>&&) final;
+    // A <video>'s own way there (webkitEnterFullscreen, the button of
+    // WebKit's media controls): the same.
+    bool supportsVideoFullscreen(HTMLMediaElementEnums::VideoFullscreenMode mode) final { return mode == HTMLMediaElementEnums::VideoFullscreenModeStandard; }
+    bool canEnterVideoFullscreen(HTMLVideoElement&, HTMLMediaElementEnums::VideoFullscreenMode mode) const final { return mode == HTMLMediaElementEnums::VideoFullscreenModeStandard; }
+    void enterVideoFullscreenForVideoElement(HTMLVideoElement&, HTMLMediaElementEnums::VideoFullscreenMode, bool) final;
+    void exitVideoFullscreenForVideoElement(HTMLVideoElement&, CompletionHandler<void(bool)>&&) final;
     void setNeedsOneShotDrawingSynchronization() final { }
     // A page behind has none (as WebKit's suspended LayerTreeHost): WebCore
     // calls this for a hidden page at once, in the middle of the layout or
@@ -631,6 +652,15 @@ struct Tab {
     MonotonicTime darkCheckedAt;
     bool darkSite { false };
     bool darkDesign { false };
+    // An element of the page has the whole window, or is to have it; what
+    // waits for the window to be so (the page's promise, the element) and
+    // for it to be as before again.
+    bool fullscreen { false };
+    RefPtr<Element> enteringElement;
+    CompletionHandler<void(ExceptionOr<void>)> willEnter;
+    CompletionHandler<bool(bool)> didEnter;
+    Vector<CompletionHandler<void()>> didExit;
+    MonotonicTime fullscreenAskedAt;
     // A link pressed with the middle button or Ctrl: opened in a tab
     // behind on the release (the page sees neither).
     URL heldLink;
@@ -953,6 +983,127 @@ void VoyagerChromeClient::runOpenPanel(LocalFrame&, FileChooser& chooser)
         fprintf(stderr, "voyager: file chooser (%s)\n", chooser.settings().allowsMultipleFiles ? "several files" : "one file");
 }
 
+// ---------------------------------------------------------------------
+// An element over the whole window (element.requestFullscreen, a video's
+// button). WebCore asks the chrome client; the pilot tells the window
+// (engineFullscreen), which takes its toolbar and its sidebar away, has the
+// compositor give it the screen and answers when it has its new size
+// (engineSetFullscreen). Then the page is told: the element is laid out
+// over the view, which has that size by then. The way back is the same.
+// A window that does not answer (a compositor that gives no screen) is not
+// waited for longer than fullscreenWithin.
+
+constexpr Seconds fullscreenWithin = 1_s;
+
+// The window is as the page asked (or is not waited for any more).
+static void fullscreenSettled(Engine& engine, Tab& tab)
+{
+    if (auto willEnter = std::exchange(tab.willEnter, nullptr)) {
+        RefPtr element = std::exchange(tab.enteringElement, nullptr);
+        auto didEnter = std::exchange(tab.didEnter, nullptr);
+        auto entered = element->document().fullscreen().willEnterFullscreen(*element, HTMLMediaElementEnums::VideoFullscreenModeStandard);
+        bool refused = entered.hasException();
+        if (engine.trace)
+            fprintf(stderr, "voyager: tab %d: <%s> %s\n", tab.id, element->localName().string().utf8().data(), refused ? "is not shown over the window" : "is over the window");
+        willEnter(WTF::move(entered));
+        didEnter(!refused);
+        if (refused)
+            tab.fullscreen = false;
+    }
+    for (auto& didExit : std::exchange(tab.didExit, { }))
+        didExit();
+    tab.dirty = true;
+}
+
+void VoyagerChromeClient::enterFullScreenForElement(Element& element, HTMLMediaElementEnums::VideoFullscreenMode, CompletionHandler<void(ExceptionOr<void>)>&& willEnter, CompletionHandler<bool(bool)>&& didEnter)
+{
+    bool already = m_tab.fullscreen && m_tab.didExit.isEmpty() && !m_tab.willEnter;
+    // (One that still waits is not shown any more.)
+    if (auto before = std::exchange(m_tab.willEnter, nullptr)) {
+        before(Exception { ExceptionCode::TypeError, "Another element was asked to be shown fullscreen."_s });
+        std::exchange(m_tab.didEnter, nullptr)(false);
+    }
+    m_tab.enteringElement = &element;
+    m_tab.willEnter = WTF::move(willEnter);
+    m_tab.didEnter = WTF::move(didEnter);
+    m_tab.fullscreen = true;
+    m_tab.fullscreenAskedAt = MonotonicTime::now();
+    if (already)
+        fullscreenSettled(m_engine, m_tab);
+}
+
+void VoyagerChromeClient::exitFullScreenForElement(Element*, CompletionHandler<void()>&& didExit)
+{
+    bool already = !m_tab.fullscreen;
+    m_tab.didExit.append(WTF::move(didExit));
+    m_tab.fullscreen = false;
+    m_tab.fullscreenAskedAt = MonotonicTime::now();
+    if (already)
+        fullscreenSettled(m_engine, m_tab);
+}
+
+// (WebCore has checked the user's gesture and taken it: HTMLMediaElement's
+// enterFullscreen. The element's own way asks for it once more.)
+void VoyagerChromeClient::enterVideoFullscreenForVideoElement(HTMLVideoElement& video, HTMLMediaElementEnums::VideoFullscreenMode, bool)
+{
+    Ref document = video.document();
+    UserGestureIndicator gesture(IsProcessingUserGesture::Yes, document.ptr());
+    document->fullscreen().requestFullscreen(video, DocumentFullscreen::ExemptIFrameAllowFullscreenRequirement, [weakVideo = WeakPtr { video }](ExceptionOr<void> result) {
+        if (RefPtr video = weakVideo.get(); video && result.hasException())
+            video->exitFullscreen();
+    });
+}
+
+void VoyagerChromeClient::exitVideoFullscreenForVideoElement(HTMLVideoElement& video, CompletionHandler<void(bool)>&& completionHandler)
+{
+    video.didStopBeingFullscreenElement();
+    completionHandler(true);
+}
+
+int engineFullscreen(Engine* engine, int id)
+{
+    Tab* tab = tabOf(engine, id);
+    if (!tab)
+        return 0;
+    bool waits = tab->willEnter || !tab->didExit.isEmpty();
+    if (waits && MonotonicTime::now() - tab->fullscreenAskedAt > fullscreenWithin) {
+        if (engine->trace)
+            fprintf(stderr, "voyager: tab %d: the window did not answer\n", tab->id);
+        fullscreenSettled(*engine, *tab);
+        waits = false;
+    }
+    // (A page that was left while an element of it was so: its document is
+    // gone, and asks for nothing any more.)
+    if (tab->fullscreen && !waits) {
+        RefPtr document = tab->frame->document();
+        if (!document || !document->fullscreen().isFullscreen())
+            tab->fullscreen = false;
+    }
+    return tab->fullscreen ? 1 : 0;
+}
+
+void engineSetFullscreen(Engine* engine, int id, int on)
+{
+    Tab* tab = tabOf(engine, id);
+    if (!tab)
+        return;
+    if (!on && tab->fullscreen) {
+        // The user left it. (An element that still waits never was so.)
+        if (auto willEnter = std::exchange(tab->willEnter, nullptr)) {
+            tab->enteringElement = nullptr;
+            tab->fullscreen = false;
+            willEnter(Exception { ExceptionCode::TypeError, "The user left fullscreen."_s });
+            std::exchange(tab->didEnter, nullptr)(false);
+            return;
+        }
+        tab->fullscreen = false;
+        if (RefPtr document = tab->frame->document())
+            document->fullscreen().fullyExitFullscreen();
+        return;
+    }
+    fullscreenSettled(*engine, *tab);
+}
+
 int loadInto(Tab* tab, const char* target)
 {
     URL url = urlOf(target);
@@ -1013,6 +1164,14 @@ void engineClose(Engine* engine, int id)
         engine->doors.remove(id);
     }
     tab->door->shut();
+    // (What waited for the window: nothing is shown any more.)
+    if (auto willEnter = std::exchange(tab->willEnter, nullptr)) {
+        tab->enteringElement = nullptr;
+        willEnter(Exception { ExceptionCode::TypeError, "The tab was closed."_s });
+        std::exchange(tab->didEnter, nullptr)(false);
+    }
+    for (auto& didExit : std::exchange(tab->didExit, { }))
+        didExit();
     if (tab->host)
         tab->host->invalidate();
     tab->frame->loader().stopAllLoaders();
@@ -2609,7 +2768,8 @@ int main(int argc, char** argv)
         engineReload, engineStop, engineLoading, engineSetDark, engineForcedDark,
         engineChooser, engineChoose, engineSetDownloads, engineDownloadCount, engineDownload,
         engineDownloadPath, engineDownloadType, engineDownloadAction, engineRaised,
-        enginePlace, engineBegin, engineLoadNumber, engineAttach, engineDetach
+        enginePlace, engineBegin, engineLoadNumber, engineAttach, engineDetach,
+        engineFullscreen, engineSetFullscreen
     };
     // main's arguments, then the environment with MLX_CANVAS=cpu (the
     // window drawn into wl_shm buffers on the CPU, which the engine

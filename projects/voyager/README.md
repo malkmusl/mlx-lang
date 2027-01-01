@@ -72,12 +72,29 @@ as far as the port has it: pictures with `loading=lazy` are fetched as
 they come near the window, `visualViewport`, `navigator.sendBeacon`,
 `navigator.permissions`, `CompressionStream`, WebKit's site quirks
 (PORT.md lists what is still missing beside Epiphany: service workers,
-notifications, Web Audio, element fullscreen, VP9 among them).
+notifications, Web Audio, VP9 among them).
 
 Scrolling and CSS animations of `transform` and `opacity` run on the
 compositor thread (PORT.md, M8): the wheel moves the page's layers without
 painting it again on the main thread, and the animation above turns at
 the display's rate (the tour shows both).
+
+## The whole screen
+
+A page can have all of the screen: `element.requestFullscreen` and a
+video's own button (`webkitEnterFullscreen`) take Voyager's toolbar and
+sidebar away and have the compositor give the window the screen. A line
+at the top says for three seconds how to leave: Escape (the page does
+not get the key). F11, another or a new tab, Ctrl+L, a page that is left
+and the page's own `document.exitFullscreen` end it too, as does a
+compositor that takes the screen back. The pointer's arrow goes after
+three seconds at rest and is there again when it moves.
+
+F11 by itself gives any page the screen; Ctrl+L brings the toolbar and
+the sidebar for as long as the address field has the keys, and F11 ends
+it. The page is told only when the window has its new size, so what it
+lays out for the whole screen is drawn once, in the right size
+(`tools/check_voyager_fullscreen.sh`).
 
 ## Threads
 
@@ -370,6 +387,8 @@ naming the engine and the window system (PORT.md, "The user agent").
 | Middle click, Ctrl+click on a link | open it in a tab behind |
 | Page Up, Page Down, Space, arrows, Home, End | the page's, or the box's or the frame's that was clicked: a page, a line, the beginning, the end |
 | Escape (popover open) | close the downloads popover |
+| F11 | the page over the whole screen, and back |
+| Escape (a page over the whole screen) | leave it |
 
 ## Building and running
 
