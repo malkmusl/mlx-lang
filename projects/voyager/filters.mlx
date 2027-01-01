@@ -137,6 +137,8 @@ pub const Set = struct {
     // Selectors shown again on every page (their hashes).
     shownHashes: Table
     hosts: usize
+    // Blocking rules that no exception undoes.
+    importants: usize
     skipped: usize
 }
 
@@ -164,6 +166,7 @@ pub fn make(size: usize) -> ?*Set {
         .but = Numbers.init(allocator),
         .shownHashes = emptyTable(),
         .hosts = 0,
+        .importants = 0,
         .skipped = 0,
     }
     _ = set.*.text.ensureTotalCapacity(size + 1)
@@ -245,6 +248,13 @@ fn wordHash(word: []const u8) -> u32 {
     return mixed(hash)
 }
 
+// (A selector's classes and ids have large and small letters.)
+fn selectorHash(selector: []const u8) -> u32 {
+    var hash = SEED
+    for byte in selector { hash = (hash ^ @intCast(u32, byte)) *% 16777619 }
+    return mixed(hash)
+}
+
 // The slot of HASH, or the free one where it would be.
 fn slotOf(table: *const Table, hash: u32) -> usize {
     const mask = table.*.slots.count() - 1
@@ -296,6 +306,8 @@ pub fn add(set: *Set, list: []const u8) -> bool {
     if first + list.length + 1 >= @intCast(usize, PLAIN) || !set.*.text.appendSlice(list) || !set.*.text.append(10) { return false }
     const text = set.*.text.items()
     var start = first
+    // (What some editors write before a text in UTF-8.)
+    if list.length >= 3 && list[0] == 0xEF && list[1] == 0xBB && list[2] == 0xBF { start += 3 }
     while start < text.length {
         var end = start
         while text[end] != 10 { end += 1 }
@@ -409,10 +421,10 @@ fn addRule(set: *Set, text: []const u8, startIn: usize, end: usize) -> bool {
         } else if std.text.same(option, "first-party") || std.text.same(option, "1p") {
             rule.flags |= if no { THIRD } else { FIRST }
         } else if std.text.same(option, "document") || std.text.same(option, "doc") {
-            // (A rule that blocks pages themselves is for addresses typed
-            // or followed; that is not done. What else it blocks is.)
-            if !no && allow { rule.kinds |= DOCUMENT }
-            if !no && !allow && option.length == line.length - options { rule.kinds |= LOADS }
+            // (A rule that blocks pages themselves, and nothing they load:
+            // not the one the user goes to, but the one of a window that a
+            // page opens.)
+            if !no { rule.kinds |= if allow { DOCUMENT } else { POPUP } }
         } else if std.text.startsWith(option, "domain=") || std.text.startsWith(option, "from=") {
             const from: usize = if option[0] == 100 { 7 } else { 5 }
             rule.domains = @intCast(u32, start + at + from)
@@ -457,9 +469,10 @@ fn addRule(set: *Set, text: []const u8, startIn: usize, end: usize) -> bool {
         rule.flags &= ~AT_END
         last -= 1
     }
-    // (A pattern of nothing holds for every address: only with a site it is
-    // for, and never for a page whole.)
-    if last == first && rule.domains == 0 {
+    // (A pattern of nothing holds for every address, `*$ping,third-party`:
+    // only where the options say for which loads, and an exception only with
+    // a site it is for.)
+    if last == first && rule.domains == 0 && (allow || rule.kinds == LOADS && (rule.flags & (THIRD | FIRST)) == 0) {
         set.*.skipped += 1
         return true
     }
@@ -473,13 +486,18 @@ fn addRule(set: *Set, text: []const u8, startIn: usize, end: usize) -> bool {
 const COMMON: [14][]const u8 = [14][]const u8{ "com", "www", "http", "https", "net", "org", "html", "js", "php", "de", "co", "css", "gif", "png" }
 
 // RULE filed under its host, its best word, or among those without one.
+// (A bare host's rule takes the place of the others under that host. Two
+// say more than it: one that no exception undoes, and one for some sites,
+// which holds on a page the rules for all pages do not. They go by a word.)
 fn file(set: *Set, side: *Side, text: []const u8, ruleIn: Rule) -> bool {
     var rule = ruleIn
     const pattern = text[@intCast(usize, rule.at)..@intCast(usize, rule.at + rule.length)]
     const number = @intCast(u32, set.*.rules.count() + 1)
     var host: usize = 0
     while host < pattern.length && isHost(pattern[host]) { host += 1 }
-    if (rule.flags & AT_HOST) != 0 && host > 0 && host < pattern.length && (pattern[host] == 47 || pattern[host] == 94 || pattern[host] == 58) {
+    if (rule.flags & IMPORTANT) != 0 { set.*.importants += 1 }
+    const more = (rule.flags & IMPORTANT) != 0 || (rule.domains != 0 && side == &set.*.blocks)
+    if (rule.flags & AT_HOST) != 0 && !more && host > 0 && host < pattern.length && (pattern[host] == 47 || pattern[host] == 94 || pattern[host] == 58) {
         const slot = place(&side.*.hosts, nameHash(pattern[0..host]))
         if slot == null { return false }
         // (A bare host says all a blocking rule could; the exceptions and
@@ -535,14 +553,16 @@ fn isSimple(selector: []const u8) -> bool {
 // Whether a selector is one of CSS (the others' words for the texts and the
 // looks of elements, scripts put in) and holds no more than a selector.
 fn isSelector(selector: []const u8) -> bool {
-    if selector.length == 0 || selector[0] == 43 || selector[0] == 94 { return false }
+    if selector.length == 0 || selector[0] == 43 || selector[0] == 94 || selector[0] == 64 { return false }
     const words: [9][]const u8 = [9][]const u8{ ":-abp-", ":has-text(", ":matches-", ":upward(", ":xpath(", ":remove(", ":style(", ":contains(", ":min-text-" }
     for word in words {
         if std.text.contains(selector, word) { return false }
     }
     // (A brace or a comment outside of quotes would end the rule it is put
-    // in.)
+    // in, and a bracket that stays open would take all rules after it along.)
     var quote: u8 = 0
+    var open: u64 = 0
+    var depth: usize = 0
     var index: usize = 0
     while index < selector.length {
         const byte = selector[index]
@@ -556,10 +576,18 @@ fn isSelector(selector: []const u8) -> bool {
             quote = byte
         } else if byte == 123 || byte == 125 || byte == 59 || (byte == 47 && index + 1 < selector.length && selector[index + 1] == 42) {
             return false
+        } else if byte == 40 || byte == 91 {
+            if depth == 64 { return false }
+            open = (open << 1) | (if byte == 91 { 1 } else { 0 })
+            depth += 1
+        } else if byte == 41 || byte == 93 {
+            if depth == 0 || ((open & 1) != 0) != (byte == 93) { return false }
+            open = open >> 1
+            depth -= 1
         }
         index += 1
     }
-    return quote == 0 && index == selector.length
+    return quote == 0 && depth == 0 && index == selector.length
 }
 
 fn addHide(set: *Set, text: []const u8, start: usize, domainsEnd: usize, selectorIn: usize, end: usize, shown: bool) -> bool {
@@ -578,7 +606,7 @@ fn addHide(set: *Set, text: []const u8, start: usize, domainsEnd: usize, selecto
         .shown = shown,
     }
     if domainsEnd == start && shown {
-        const slot = place(&set.*.shownHashes, wordHash(text[selector..end]))
+        const slot = place(&set.*.shownHashes, selectorHash(text[selector..end]))
         if slot == null { return false }
         slot.?.*.value = 1
         return true
@@ -623,8 +651,11 @@ pub fn hostOf(address: []const u8) -> []const u8 {
         if address[end] == 64 { start = end + 1 }
         end += 1
     }
-    if start < end && address[start] == 91 { return address[start..end] }
     var colon = start
+    // (An IPv6 address's own colons are in its brackets.)
+    if start < end && address[start] == 91 {
+        while colon < end && address[colon] != 93 { colon += 1 }
+    }
     while colon < end && address[colon] != 58 { colon += 1 }
     return address[start..colon]
 }
@@ -824,7 +855,7 @@ fn found(set: *const Set, side: *const Side, load: *Load, wanted: u32) -> u32 {
                 const place_ = @intCast(usize, value & ~PLAIN)
                 const length = load.*.hostEnd - at
                 const text = set.*.text.items()
-                if text[place_ + length] == 94 && isUnder(text[place_..place_ + length], address[at..load.*.hostEnd]) { return value }
+                if place_ + length < text.length && text[place_ + length] == 94 && isUnder(text[place_..place_ + length], address[at..load.*.hostEnd]) { return value }
             }
         }
     }
@@ -854,9 +885,10 @@ fn found(set: *const Set, side: *const Side, load: *Load, wanted: u32) -> u32 {
 fn loadOf(address: []const u8, page: []const u8, kind: u32) -> Load {
     const host = hostOf(address)
     const start = if host.length == 0 { 0 } else { @intFromPtr(host.pointer) - @intFromPtr(address.pointer) }
-    // (Nothing is said so far behind in an address that a rule asks for.)
+    // (Nothing is said so far behind an address's host that a rule asks for.)
+    const most = start + host.length + 4096
     return Load.{
-        .address = address[0..if address.length > 4096 { 4096 } else { address.length }],
+        .address = address[0..if address.length > most { most } else { address.length }],
         .hostStart = start,
         .hostEnd = start + host.length,
         .page = hostOf(page),
@@ -871,11 +903,11 @@ fn loadOf(address: []const u8, page: []const u8, kind: u32) -> Load {
 pub fn blocks(set: *const Set, address: []const u8, page: []const u8, kind: u32, says: u32) -> bool {
     if (says & DOCUMENT) != 0 { return false }
     var load = loadOf(address, page, kind)
-    if load.hostEnd == load.hostStart || load.hostEnd > load.address.length { return false }
+    if load.hostEnd == load.hostStart { return false }
     load.onlyMeant = (says & GENERIC_BLOCK) != 0
-    const rule = found(set, if kind == POPUP { &set.*.popups } else { &set.*.blocks }, &load, 0)
-    if rule == 0 { return false }
-    if (rule & PLAIN) == 0 && (set.*.rules.items()[@intCast(usize, rule - 1)].flags & IMPORTANT) != 0 { return true }
+    const side = if kind == POPUP { &set.*.popups } else { &set.*.blocks }
+    if set.*.importants != 0 && found(set, side, &load, IMPORTANT) != 0 { return true }
+    if found(set, side, &load, 0) == 0 { return false }
     load.onlyMeant = false
     return found(set, &set.*.allows, &load, 0) == 0
 }
@@ -885,7 +917,7 @@ pub fn blocks(set: *const Set, address: []const u8, page: []const u8, kind: u32,
 pub fn pageSays(set: *const Set, address: []const u8) -> u32 {
     var says: u32 = 0
     var load = loadOf(address, address, DOCUMENT)
-    if load.hostEnd == load.hostStart || load.hostEnd > load.address.length { return 0 }
+    if load.hostEnd == load.hostStart { return 0 }
     const kinds: [4]u32 = [4]u32{ DOCUMENT, GENERIC_HIDE, ELEMENT_HIDE, GENERIC_BLOCK }
     for kind in kinds {
         load.kind = kind
@@ -910,7 +942,7 @@ pub fn generic(set: *const Set, less: ?*const Table, into: *Bytes) -> bool {
     var inRule: usize = 0
     for number in set.*.simple.items() {
         const selector = selectorOf(set, number)
-        const hash = wordHash(selector)
+        const hash = selectorHash(selector)
         if lookup(&set.*.shownHashes, hash) != 0 || (less != null && lookup(less.?, hash) != 0) { continue }
         if inRule > 0 && !into.*.append(44) { return false }
         if !into.*.appendSlice(selector) { return false }
@@ -925,7 +957,7 @@ pub fn generic(set: *const Set, less: ?*const Table, into: *Bytes) -> bool {
     // other with it.)
     for number in set.*.others.items() {
         const selector = selectorOf(set, number)
-        const hash = wordHash(selector)
+        const hash = selectorHash(selector)
         if lookup(&set.*.shownHashes, hash) != 0 || (less != null && lookup(less.?, hash) != 0) { continue }
         if !into.*.appendSlice(selector) || !into.*.appendSlice(HIDDEN) { return false }
     }
@@ -952,9 +984,9 @@ fn gather(set: *const Set, name: []const u8, host: []const u8, shown: ?*Table, l
             if hide.*.shown != (shown != null) || !isMeant(text[@intCast(usize, hide.*.domains)..@intCast(usize, hide.*.domains + hide.*.domainsLength)], 44, host) { continue }
             const selector = selectorOf(set, link.*.hide)
             if shown != null {
-                const slot = place(shown.?, wordHash(selector))
+                const slot = place(shown.?, selectorHash(selector))
                 if slot != null { slot.?.*.value = 1 }
-            } else if lookup(less, wordHash(selector)) == 0 {
+            } else if lookup(less, selectorHash(selector)) == 0 {
                 _ = into.*.appendSlice(selector)
                 _ = into.*.appendSlice(HIDDEN)
             }
@@ -984,7 +1016,7 @@ pub fn hidden(set: *const Set, address: []const u8, says: u32, into: *Bytes) -> 
             const hide = &set.*.hides.items()[@intCast(usize, number)]
             if !isMeant(text[@intCast(usize, hide.*.domains)..@intCast(usize, hide.*.domains + hide.*.domainsLength)], 44, host) { continue }
             const selector = selectorOf(set, number)
-            if lookup(&shown, wordHash(selector)) != 0 { continue }
+            if lookup(&shown, selectorHash(selector)) != 0 { continue }
             _ = into.*.appendSlice(selector)
             _ = into.*.appendSlice(HIDDEN)
         }

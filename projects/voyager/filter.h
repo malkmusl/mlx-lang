@@ -240,7 +240,8 @@ private:
     {
         Ref contents = StyleSheetContents::create(String(), CSSParserContext(HTMLStandardMode));
         contents->setIsUserStyleSheet(true);
-        contents->parseString(String::fromUTF8(css.span()));
+        // (A list may have been written in another way than UTF-8.)
+        contents->parseString(String::fromUTF8ReplacingInvalidSequences(byteCast<char8_t>(css.span())));
         return contents;
     }
 
@@ -350,7 +351,7 @@ private:
         if (m_fetching || m_ended || !voyager_site_blocks(""))
             return;
         for (auto& list : lists()) {
-            if (list.address.isEmpty() || m_tried.contains(list.address))
+            if (!URL { list.address }.isValid() || m_tried.contains(list.address))
                 continue;
             int64_t age = voyager_filters_age(list.path.data());
             if (age >= 0 && age < keptFor)

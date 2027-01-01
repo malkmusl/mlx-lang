@@ -315,10 +315,12 @@ them in its profile (`~/.local/share/voyager/filters`). Until they are
 there, 45 well-known ad servers are blocked. `own.txt` in that directory is
 for rules of your own.
 
-Left out of a list, and counted nowhere else: rules that are regular
-expressions (35 of the three lists'), and those that need a script or a
-selector no style sheet has (`#?#`, 428), or an option Voyager does not
-know. YouTube's ads come from the hosts its films do, so no rule names them:
+Left out of a list (586 of the three lists' rules): those that are regular
+expressions, those that need a script, a style of their own or a selector no
+style sheet has (`#?#`), and those with an option Voyager does not know. What
+is left answers as another blocker does that reads the same lists
+(Ghostery's, asked 53,000 loads and 4,200 pages on 2027-01-01; that one has
+no `$genericblock`). YouTube's ads come from the hosts its films do, so no rule names them:
 Voyager takes them out of what the page is told of a film, before its
 script reads it (`blocklists.mlx`). That is made for YouTube's pages as they
 are now, and ends when they say it otherwise.
