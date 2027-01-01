@@ -46,6 +46,10 @@ Done, tested here (4-core cloud container, lavapipe: no video GPU):
   pages are told that no pointer can hover (`(hover: hover)` is false:
   WebKit's EmptyChromeClient, whose answer an embedder cannot change
   without a chrome client all its own).
+- Every option a page gave its `fetch` or XMLHttpRequest was the default
+  until CODEGEN_EPOCH 200 (2027-01-01, a whole build of WebKit): mlx-cc
+  copied an object from a derived one through the wrong constructor. Seen
+  first as `fetch("data:...")`, which YouTube's page asks for, refused.
 - VP9, AV1 and Opus are not decoded, and every question of a page about
   them says so: YouTube then sends H.264, 1080p at most.
 - Voyager's Backspace crash on YouTube's search box (commit d76b100):
