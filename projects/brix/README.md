@@ -2447,8 +2447,8 @@ Info.STAGE):
   match, the line says which step failed and the card goes back to what
   it was before the stage: the SMC's power management off as Linux
   switches it off, the arbiter on its first set, the SMC's words and the
-  registers as they were. The SMC's fan and thermal control is not
-  switched on; the kernel guards the heat instead with the temperature
+  registers as they were. The SMC's thermal control is not switched
+  on; the kernel guards the heat instead with the temperature
   it reads once a second anyway: at 80 C or more (5 C under the table's
   target where that is lower) the boot level alone is enabled again,
   10 C under that the highest again, and the step's line says so. The
@@ -2475,9 +2475,8 @@ Info.STAGE):
   (it was 'top'); the way back: ...; then up as the stage goes: ...").
   `gpuclock show` says the mode, the level, the clock read back, the
   voltage the table asks for there, the temperature and the fan: its
-  mode, its duty and its revolutions a minute as its registers read
-  (the fan itself stays as the firmware left it), and what the card's
-  own fan table says. No key chooses a mode at a boot. The fan is read
+  mode, its duty and its revolutions a minute as its registers read,
+  and what the card's own fan table says. No key chooses a mode at a boot. The fan is read
   at the stage too (kernel/gpu_power_fan.mlx): one line after P1's
   ("gpu: the fan, read and not changed: mode 2 as the firmware left it
   ..., duty 51 of 135 (37.7 %), 1296 revolutions a minute ...; its fan
@@ -2485,9 +2484,12 @@ Info.STAGE):
   the fan stops when the card is cool ..."), and the guard's lines end
   with the duty and the speed ("; the fan: mode 2, duty ..."), so a
   log says whether the fan follows the heat by itself.
-  The fan's control is handed to the card's controller only on request,
-  never at a boot: `gpuclock fan smc` (system_graphics' what 6) writes
-  the SMC's fan table from the card's own and starts its fan control as
+  The fan's control is handed to the card's controller after P3 of every
+  boot: left in the firmware's mode, the fan of the RX 580 here turned at
+  10 % of its duty with the card at 78 C, where its own table asks for 20 %
+  at the least and aims at 70 C (read on the card on 2027-01-01, where the
+  SMC also took the start). That, and `gpuclock fan smc` (system_graphics'
+  what 6), writes the SMC's fan table from the card's own and starts its fan control as
   Linux does for this chip (polaris10_thermal_setup_fan_table, smu7_fan_
   ctrl_start_smc_fan_control: the lowest duty, the engine clock for
   quiet, PPSMC_StartFanControl by the table, the target temperature,
@@ -2511,10 +2513,13 @@ Info.STAGE):
   guard on the fan: 77 C, 5 C over the fan table's target of 72 C, and
   the fan stands under the SMC's fan control ...: the fan is given back
   to the firmware's mode 2 ..."). A mode's change, the stage's way back
-  and the machine going down give the fan back first; after a mode's
-  change the fan stays the firmware's until `gpuclock fan smc` is asked
-  again. Nobody has run this on the card yet: ask for it with the log
-  open, and watch the duty in `gpuclock show`.
+  and the machine going down give the fan back first; the way up of a
+  mode's change then starts the control again. After `gpuclock fan
+  firmware`, or a give-back of the guard's, the fan stays the firmware's
+  until `gpuclock fan smc` or the next boot. What the duty does over time
+  on the card is not read yet: `gpuclock show` says it. Every request but
+  the two `show` prints the kernel's own line of it in the terminal, so a
+  refusal says which bound did not hold and by what value.
   The memory clock stays where the firmware left it (300 MHz on the
   RX 580 here) until it is asked for (kernel/gpu_power_memory.mlx, the end
   of kernel/gpu_power.mlx, whose head says what is done and why;

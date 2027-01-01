@@ -2158,11 +2158,16 @@ New at a default boot:
 - One line reads the fan and changes nothing ("gpu: the fan, read and
   not changed: ..."): its mode, duty, speed and the card's fan table.
 
-By request only (never at a boot, but for the memory clock where a file
-asks for it, below), with `gpuclock` from the first
+- After P3 the fan is given to the SMC's own control (what `gpuclock fan
+  smc` does, below). In the firmware's mode the fan of the RX 580 turned
+  at 10 % with the card at 78 C (read on the card on 2027-01-01; the SMC
+  took the start there).
+
+By request only (never at a boot, but for the fan, above, and the memory
+clock where a file asks for it, below), with `gpuclock` from the first
 process or a process of user 0; every other processor is held still for
 a change, about a second, and each request has one line in the kernel's
-log:
+log, which gpuclock prints too:
 
     gpuclock show            read only: mode, level, clock read back,
                              the memory clock and how it stands,
@@ -2275,7 +2280,8 @@ What remains:
   the memory clock does not go up and down with the card's work (the
   highest level alone, as the mode 'top' does with the engine's), and the
   card's idle draw is higher for it.
-- The modes `boot` and `auto` and the fan's control on the real card.
+- The modes `boot` and `auto` on the real card, and how the fan's duty
+  follows the heat there under the SMC's control.
 - The fan under the SMC's control does not stop when the card is cool
   (Linux's PPSMC_MSG_EnableZeroRpm is not sent), and the control is
   started by the table (FAN_CONTROL_TABLE); Linux starts its fuzzy
