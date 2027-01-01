@@ -22,6 +22,8 @@
 # VOYAGER_ENVIRONMENT="NAME=VALUE ..." is set for Voyager alone (as
 # MLX_LEAK_CHECK=1 or MLX_VIDEO_DECODER=cpu).
 set -uo pipefail
+# (No ad lists fetched from their server: tools/check_voyager_filters.sh.)
+export VOYAGER_BLOCK_ADS=0
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"

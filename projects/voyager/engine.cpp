@@ -38,6 +38,7 @@
 // Built by ./mlx build webkit-mlx-voyager (mlx-out/webkit/mlx/bin/voyager);
 // tools/check_voyager.sh runs it on the compositor.
 #include "config.h"
+#include "filter.h"
 
 #include "Chrome.h"
 #include "DeprecatedGlobalSettings.h"
@@ -252,6 +253,13 @@ struct VoyagerEngine {
     // again: what the page waits for. ON 0 while the page still is so: the
     // user left it (Escape, another tab).
     void (*setFullscreen)(Engine*, int tab, int on);
+    // voyager.conf's text came (voyager_site_dark and the ad blocker's
+    // questions are answered from it).
+    void (*settingsCame)(Engine*);
+    // What was blocked on the tab's page (filter.h): -1 where nothing ever
+    // is, else twice the number of its loads, one more when its site is not
+    // left alone.
+    int (*blocking)(Engine*, int tab);
 };
 
 // The messages of the window's thread as libvoyager.so's exports hand
@@ -661,6 +669,8 @@ struct Tab {
     CompletionHandler<bool(bool)> didEnter;
     Vector<CompletionHandler<void()>> didExit;
     MonotonicTime fullscreenAskedAt;
+    // What the ad blocker knows of its page.
+    FilteredPage filtered;
     // A link pressed with the middle button or Ctrl: opened in a tab
     // behind on the release (the page sees neither).
     URL heldLink;
@@ -965,6 +975,9 @@ Tab* openTab(Engine& engine, bool foreground, LocalFrame* opener)
 
 RefPtr<Page> VoyagerChromeClient::createWindow(LocalFrame& opener, const String&, const WindowFeatures&, const NavigationAction& action)
 {
+    // (A window for an ad is not opened: the page is told null.)
+    if (RefPtr document = opener.document(); document && VoyagerFilter::singleton().blocks(*document, action.url(), MlxContentFilter::Popup))
+        return nullptr;
     Tab* tab = openTab(m_engine, true, &opener);
     if (RefPtr openerPage = opener.page(); tab && openerPage)
         MlxProfile::pageOpened(*openerPage, *tab->page);
@@ -1102,6 +1115,14 @@ void engineSetFullscreen(Engine* engine, int id, int on)
         return;
     }
     fullscreenSettled(*engine, *tab);
+}
+
+void engineSettingsCame(Engine*) { VoyagerFilter::singleton().settingsCame(); }
+
+int engineBlocking(Engine* engine, int id)
+{
+    Tab* tab = tabOf(engine, id);
+    return tab && tab->page ? VoyagerFilter::singleton().state(*tab->page) : -1;
 }
 
 int loadInto(Tab* tab, const char* target)
@@ -2516,6 +2537,7 @@ void gatherFacts(int argc, char** argv)
     const char* home = getenv("HOME");
     String settings = configHome && *configHome ? String::fromUTF8(configHome) : makeString(String::fromUTF8(home ? home : ""), "/.config"_s);
     addFact("Settings"_s, makeString(settings, "/mlx/appearance.conf (the desktop's colour scheme)"_s));
+    addFact("Ad blocking"_s, VoyagerFilter::singleton().facts());
     addFact("Profile"_s, makeString(MlxProfile::dataDirectory(), " (local storage, IndexedDB, cookies)"_s));
     addFact("Cache"_s, makeString(MlxProfile::cacheDirectory(), " (the HTTP cache)"_s));
 }
@@ -2744,6 +2766,13 @@ int main(int argc, char** argv)
         else if (!download.received && download.path.isEmpty())
             fprintf(stderr, "voyager: download of %s as %s\n", download.url.utf8().data(), download.name.utf8().data());
     });
+    VoyagerFilter::singleton().start([](Page& page) -> FilteredPage* {
+        for (auto& tab : engine.tabs.values()) {
+            if (tab->page == &page)
+                return &tab->filtered;
+        }
+        return nullptr;
+    }, mlxUserAgent("Voyager"_s, voyagerVersion, windowSystem), engine.trace);
     // (What was given is checked now, before a tab is made and a window
     // opens.)
     if (!urlOf(target).isValid()) {
@@ -2769,7 +2798,7 @@ int main(int argc, char** argv)
         engineChooser, engineChoose, engineSetDownloads, engineDownloadCount, engineDownload,
         engineDownloadPath, engineDownloadType, engineDownloadAction, engineRaised,
         enginePlace, engineBegin, engineLoadNumber, engineAttach, engineDetach,
-        engineFullscreen, engineSetFullscreen
+        engineFullscreen, engineSetFullscreen, engineSettingsCame, engineBlocking
     };
     // main's arguments, then the environment with MLX_CANVAS=cpu (the
     // window drawn into wl_shm buffers on the CPU, which the engine
@@ -2786,6 +2815,7 @@ int main(int argc, char** argv)
     arguments.append(canvas);
     arguments.append(nullptr);
     long failed = voyager_run(&table, argc, arguments.mutableSpan().data());
+    VoyagerFilter::singleton().end();
     // (What the profile has pending written: local storage's changes.)
     MlxProfile::close();
     if (failed)

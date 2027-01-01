@@ -17,6 +17,8 @@
 #     (--voyager: that program checked instead, not built; --keep: the logs
 #     kept in DIR; PAGE: those alone)
 set -uo pipefail
+# (No ad lists fetched from their server: tools/check_voyager_filters.sh.)
+export VOYAGER_BLOCK_ADS=0
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"

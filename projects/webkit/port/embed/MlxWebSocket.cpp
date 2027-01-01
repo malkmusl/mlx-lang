@@ -2,6 +2,7 @@
 #include "config.h"
 #include "MlxWebSocket.h"
 
+#include "MlxContentFilter.h"
 #include "Blob.h"
 #include "Document.h"
 #include "ResourceRequest.h"
@@ -25,14 +26,15 @@ namespace {
 // the main thread. Sending and closing are the main thread's.
 class MlxWebSocketChannel final : public ThreadableWebSocketChannel, public RefCounted<MlxWebSocketChannel> {
 public:
-    static Ref<MlxWebSocketChannel> create(WebSocketChannelClient& client) { return adoptRef(*new MlxWebSocketChannel(client)); }
+    static Ref<MlxWebSocketChannel> create(Document& document, WebSocketChannelClient& client) { return adoptRef(*new MlxWebSocketChannel(document, client)); }
 
     void ref() const final { RefCounted::ref(); }
     void deref() const final { RefCounted::deref(); }
 
 private:
-    explicit MlxWebSocketChannel(WebSocketChannelClient& client)
-        : m_client(&client)
+    MlxWebSocketChannel(Document& document, WebSocketChannelClient& client)
+        : m_document(document)
+        , m_client(&client)
         , m_progressIdentifier(WebSocketChannelIdentifier::generate())
     {
     }
@@ -43,6 +45,13 @@ private:
             return ConnectStatus::KO;
         m_url = url;
         m_handshakeCreated = true;
+        // (One the embedder does not want fails as one nobody answers.)
+        if (MlxContentFilter::blocks(protect(m_document.get()).get(), url, MlxContentFilter::WebSocket)) {
+            RunLoop::mainSingleton().dispatch([protectedThis = Ref { *this }] {
+                protectedThis->didOpen(0);
+            });
+            return ConnectStatus::OK;
+        }
         Thread::create("org.mlx.websocket"_s, [protectedThis = Ref { *this }, url = url.string().utf8(), protocol = protocol.utf8()] {
             size_t socket = mlxweb_ws_connect(url.data(), protocol.data());
             RunLoop::mainSingleton().dispatch([protectedThis, socket] {
@@ -161,6 +170,7 @@ private:
     ResourceRequest clientHandshakeRequest(const CookieGetter&) const final { return ResourceRequest { URL { m_url } }; }
     const ResourceResponse& serverHandshakeResponse() const final { return m_response; }
 
+    WeakPtr<Document, WeakPtrImplWithEventTargetData> m_document;
     WebSocketChannelClient* m_client;
     WebSocketChannelIdentifier m_progressIdentifier;
     URL m_url;
@@ -175,9 +185,9 @@ private:
 
 class MlxSocketProvider final : public SocketProvider {
 public:
-    RefPtr<ThreadableWebSocketChannel> createWebSocketChannel(Document&, WebSocketChannelClient& client, IsInitiatedByDedicatedWorker) final
+    RefPtr<ThreadableWebSocketChannel> createWebSocketChannel(Document& document, WebSocketChannelClient& client, IsInitiatedByDedicatedWorker) final
     {
-        return MlxWebSocketChannel::create(client);
+        return MlxWebSocketChannel::create(document, client);
     }
 
     std::pair<RefPtr<WebTransportSession>, Ref<WebTransportSessionPromise>> initializeWebTransportSession(ScriptExecutionContext&, WebTransportSessionClient&, const URL&, const WebTransportOptions&) final

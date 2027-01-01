@@ -1,0 +1,998 @@
+// Voyager's filter engine: which loads of a page are not made and which of
+// its elements are not shown (an ad blocker's two questions), from lists in
+// the format of Adblock Plus that EasyList and the others are written in.
+// Pure: text in, answers out (blocklists.mlx has the lists' files,
+// tests/filters.mlx holds this module to what it says).
+//
+//     ||ads.example^                    every load from that host and those under it
+//     ||example.com/ads/*$script        a pattern: || at a host's start, | at the
+//     |https://x.example/a|             address's start or end, * anything, ^ a
+//     -banner-ad.                       separator (or the end), else anywhere in it
+//     $third-party,image,domain=a.de|~b.a.de
+//                                       only loads by another site, of these kinds,
+//                                       from pages of these
+//     @@||example.com^$document         an exception (here: that page whole)
+//     ##.ad-banner                      an element not shown, on all pages
+//     a.de,~b.a.de###top                on these
+//     a.de#@#.ad-banner                 shown there all the same
+//
+// What a list's line says beyond that (regular expressions, the texts of
+// elements, replaced answers) is left out whole, not half: SKIPPED counts
+// these lines.
+//
+// How it is fast: most lines are a bare host. They are a hash table of
+// places in the text and nothing else, asked once for each name the
+// address's host lies under. A pattern that starts with a whole host is in
+// the same table, every other one in a second table under the longest whole
+// word in it, asked once for each word of the address; what has no word
+// (few) is tried each time. So one question is some twenty looks, not
+// 130,000 (tests/filters.mlx measures it).
+const std = @import("std")
+const list_module = @import("std.containers.array_list")
+const psl = @import("std.http.psl")
+
+pub const Bytes = list_module.ArrayList(u8)
+
+// What is loaded (one bit each); POPUP: the page of a window that a page
+// opened.
+pub const SCRIPT: u32 = 1
+pub const IMAGE: u32 = 2
+pub const STYLESHEET: u32 = 4
+pub const SUBDOCUMENT: u32 = 8
+pub const REQUEST: u32 = 16
+pub const WEBSOCKET: u32 = 32
+pub const PING: u32 = 64
+pub const MEDIA: u32 = 128
+pub const FONT: u32 = 256
+pub const OBJECT: u32 = 512
+pub const OTHER: u32 = 1024
+const LOADS: u32 = 2047
+pub const POPUP: u32 = 2048
+// What an exception says of a page: nothing is blocked or hidden on it; the
+// rules for all pages hide nothing on it, or none do; no rule without
+// `domain=` blocks on it.
+pub const DOCUMENT: u32 = 4096
+pub const GENERIC_HIDE: u32 = 8192
+pub const ELEMENT_HIDE: u32 = 16384
+pub const GENERIC_BLOCK: u32 = 32768
+
+// A rule's flags.
+const AT_HOST: u32 = 1
+const AT_START: u32 = 2
+const AT_END: u32 = 4
+const CASE: u32 = 8
+const THIRD: u32 = 16
+const FIRST: u32 = 32
+const IMPORTANT: u32 = 64
+
+// A pattern with what belongs to it: places in the lists' text.
+const Rule = struct {
+    at: u32
+    length: u32
+    flags: u32
+    kinds: u32
+    domains: u32
+    domainsLength: u32
+    // The next one under the same word (its number and one; 0: none).
+    next: u32
+}
+
+// An element not shown: its selector, and the sites it is meant for.
+const Hide = struct {
+    at: u32
+    length: u32
+    domains: u32
+    domainsLength: u32
+    shown: bool
+}
+
+const Link = struct {
+    hide: u32
+    next: u32
+}
+
+const Slot = struct {
+    hash: u32
+    // 0: free. With PLAIN: a bare host's place in the text. Else the number
+    // of the first rule (or link) and one.
+    value: u32
+}
+
+const PLAIN: u32 = 0x80000000
+
+const Rules = list_module.ArrayList(Rule)
+const Hides = list_module.ArrayList(Hide)
+const Links = list_module.ArrayList(Link)
+const Slots = list_module.ArrayList(Slot)
+const Numbers = list_module.ArrayList(u32)
+
+// An open hash table of slots, at most half full.
+const Table = struct {
+    slots: Slots
+    used: usize
+}
+
+// Blocking rules, exceptions, or rules for windows.
+const Side = struct {
+    hosts: Table
+    words: Table
+    loose: Numbers
+}
+
+pub const Set = struct {
+    text: Bytes
+    rules: Rules
+    blocks: Side
+    allows: Side
+    popups: Side
+    hides: Hides
+    links: Links
+    hideHosts: Table
+    // The elements hidden on all pages: simple selectors (a class, an id)
+    // and the others, each a place in `hides`; those with a site they are
+    // not meant for.
+    simple: Numbers
+    others: Numbers
+    but: Numbers
+    // Selectors shown again on every page (their hashes).
+    shownHashes: Table
+    hosts: usize
+    skipped: usize
+}
+
+fn emptyTable() -> Table { return Table.{ .slots = Slots.init(std.heap.allocator()), .used = 0 } }
+
+fn emptySide() -> Side { return Side.{ .hosts = emptyTable(), .words = emptyTable(), .loose = Numbers.init(std.heap.allocator()) } }
+
+// An empty set for about SIZE bytes of lists (they do not move then).
+pub fn make(size: usize) -> ?*Set {
+    const allocator = std.heap.allocator()
+    const memory = allocator.alloc(@sizeOf(Set), 16)
+    if memory == null { return null }
+    const set: *Set = unsafe { @ptrCast(*Set, memory.?) }
+    set.* = Set.{
+        .text = Bytes.init(allocator),
+        .rules = Rules.init(allocator),
+        .blocks = emptySide(),
+        .allows = emptySide(),
+        .popups = emptySide(),
+        .hides = Hides.init(allocator),
+        .links = Links.init(allocator),
+        .hideHosts = emptyTable(),
+        .simple = Numbers.init(allocator),
+        .others = Numbers.init(allocator),
+        .but = Numbers.init(allocator),
+        .shownHashes = emptyTable(),
+        .hosts = 0,
+        .skipped = 0,
+    }
+    _ = set.*.text.ensureTotalCapacity(size + 1)
+    // (Place 0 is no rule's: 0 says "none".)
+    _ = set.*.text.append(10)
+    return set
+}
+
+fn freeSide(side: *Side) -> void {
+    side.*.hosts.slots.clearAndFree()
+    side.*.words.slots.clearAndFree()
+    side.*.loose.clearAndFree()
+}
+
+pub fn free(set: *Set) -> void {
+    set.*.text.clearAndFree()
+    set.*.rules.clearAndFree()
+    freeSide(&set.*.blocks)
+    freeSide(&set.*.allows)
+    freeSide(&set.*.popups)
+    set.*.hides.clearAndFree()
+    set.*.links.clearAndFree()
+    set.*.hideHosts.slots.clearAndFree()
+    set.*.simple.clearAndFree()
+    set.*.others.clearAndFree()
+    set.*.but.clearAndFree()
+    set.*.shownHashes.slots.clearAndFree()
+    unsafe { std.heap.allocator().free(@ptrCast([*]u8, set), @sizeOf(Set), 16) }
+}
+
+// How many rules block, and how many hide.
+pub fn blocking(set: *const Set) -> usize { return set.*.hosts + set.*.rules.count() }
+
+pub fn hiding(set: *const Set) -> usize { return set.*.hides.count() }
+
+// ---------------------------------------------------------------------------
+// Letters, names and hashes
+
+fn low(byte: u8) -> u8 { return if byte >= 65 && byte <= 90 { byte | 32 } else { byte } }
+
+fn isWord(byte: u8) -> bool { return (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || byte == 37 }
+
+fn isHost(byte: u8) -> bool { return (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || (byte >= 65 && byte <= 90) || byte == 45 || byte == 46 || byte == 95 }
+
+// What `^` stands for: anything but a letter, a digit and _ - . %.
+fn isSeparator(byte: u8) -> bool { return !(isHost(byte) || byte == 37) }
+
+const SEED: u32 = 2166136261
+
+fn stepped(hash: u32, byte: u8) -> u32 { return (hash ^ @intCast(u32, low(byte))) *% 16777619 }
+
+// (The multiplication leaves the low bits weak: a table takes them mixed.)
+fn mixed(hash: u32) -> u32 {
+    const a = hash ^ (hash >> 15)
+    const b = a *% 0x85EBCA6B
+    const c = b ^ (b >> 13)
+    return if c == 0 { 1 } else { c }
+}
+
+// A name's hash, from its end to its start: that of all names it lies under
+// comes with it.
+fn nameHash(name: []const u8) -> u32 {
+    var hash = SEED
+    var index = name.length
+    while index > 0 {
+        index -= 1
+        hash = stepped(hash, name[index])
+    }
+    return mixed(hash)
+}
+
+fn wordHash(word: []const u8) -> u32 {
+    var hash = SEED
+    var index: usize = 0
+    while index < word.length {
+        hash = stepped(hash, word[index])
+        index += 1
+    }
+    return mixed(hash)
+}
+
+// The slot of HASH, or the free one where it would be.
+fn slotOf(table: *const Table, hash: u32) -> usize {
+    const mask = table.*.slots.count() - 1
+    const slots = table.*.slots.items()
+    var index = @intCast(usize, hash) & mask
+    while slots[index].value != 0 && slots[index].hash != hash { index = (index + 1) & mask }
+    return index
+}
+
+fn lookup(table: *const Table, hash: u32) -> u32 {
+    if table.*.used == 0 { return 0 }
+    return table.*.slots.items()[slotOf(table, hash)].value
+}
+
+// The slot for HASH to write to, the table grown when it is half full; null
+// without memory.
+fn place(table: *Table, hash: u32) -> ?*Slot {
+    if (table.*.used + 1) * 2 > table.*.slots.count() {
+        const wanted = if table.*.slots.count() == 0 { 256 } else { table.*.slots.count() * 2 }
+        var larger = Table.{ .slots = Slots.init(std.heap.allocator()), .used = table.*.used }
+        if !larger.slots.appendNTimes(Slot.{ .hash = 0, .value = 0 }, wanted) { return null }
+        const old = table.*.slots.items()
+        var index: usize = 0
+        while index < old.length {
+            if old[index].value != 0 {
+                const at = slotOf(&larger, old[index].hash)
+                larger.slots.items()[at] = old[index]
+            }
+            index += 1
+        }
+        table.*.slots.clearAndFree()
+        table.* = @move(larger)
+    }
+    const at = slotOf(table, hash)
+    const slot = &table.*.slots.items()[at]
+    if slot.*.value == 0 {
+        slot.*.hash = hash
+        table.*.used += 1
+    }
+    return slot
+}
+
+// ---------------------------------------------------------------------------
+// Reading lists
+
+// The rules of LIST added to SET. False without memory.
+pub fn add(set: *Set, list: []const u8) -> bool {
+    const first = set.*.text.count()
+    if first + list.length + 1 >= @intCast(usize, PLAIN) || !set.*.text.appendSlice(list) || !set.*.text.append(10) { return false }
+    const text = set.*.text.items()
+    var start = first
+    while start < text.length {
+        var end = start
+        while text[end] != 10 { end += 1 }
+        var last = end
+        while last > start && text[last - 1] <= 32 { last -= 1 }
+        var from = start
+        while from < last && text[from] <= 32 { from += 1 }
+        if last > from && !addLine(set, text, from, last) { return false }
+        start = end + 1
+    }
+    return true
+}
+
+fn addLine(set: *Set, text: []const u8, start: usize, end: usize) -> bool {
+    const head = text[start]
+    // (A comment, or the format's name.)
+    if head == 33 || head == 91 { return true }
+    if head == 124 && end > start + 3 && text[start + 1] == 124 {
+        var at = start + 2
+        while at < end && isHost(text[at]) { at += 1 }
+        if at + 1 == end && text[at] == 94 && at > start + 2 { return addHost(set, text, start + 2, at) }
+    }
+    // An element's line: domains, then ## or #@# (or one of the kinds left
+    // out: #?#, #$#, #%#).
+    var at = start
+    while at + 1 < end {
+        if text[at] == 35 {
+            if text[at + 1] == 35 { return addHide(set, text, start, at, at + 2, end, false) }
+            if at + 2 < end && text[at + 1] == 64 && text[at + 2] == 35 { return addHide(set, text, start, at, at + 3, end, true) }
+            if at + 2 < end && (text[at + 1] == 63 || text[at + 1] == 36 || text[at + 1] == 37 || text[at + 1] == 64) {
+                set.*.skipped += 1
+                return true
+            }
+        }
+        at += 1
+    }
+    return addRule(set, text, start, end)
+}
+
+fn addHost(set: *Set, text: []const u8, start: usize, end: usize) -> bool {
+    const slot = place(&set.*.blocks.hosts, nameHash(text[start..end]))
+    if slot == null { return false }
+    set.*.hosts += 1
+    // (What other rules say of the host is in this one.)
+    slot.?.*.value = PLAIN | @intCast(u32, start)
+    return true
+}
+
+const Option = struct { name: []const u8, kind: u32 }
+
+const KINDS: [18]Option = [18]Option{
+    Option.{ .name = "script", .kind = SCRIPT },
+    Option.{ .name = "image", .kind = IMAGE },
+    Option.{ .name = "stylesheet", .kind = STYLESHEET },
+    Option.{ .name = "css", .kind = STYLESHEET },
+    Option.{ .name = "subdocument", .kind = SUBDOCUMENT },
+    Option.{ .name = "frame", .kind = SUBDOCUMENT },
+    Option.{ .name = "xmlhttprequest", .kind = REQUEST },
+    Option.{ .name = "xhr", .kind = REQUEST },
+    Option.{ .name = "websocket", .kind = WEBSOCKET },
+    Option.{ .name = "ping", .kind = PING },
+    Option.{ .name = "media", .kind = MEDIA },
+    Option.{ .name = "font", .kind = FONT },
+    Option.{ .name = "object", .kind = OBJECT },
+    Option.{ .name = "other", .kind = OTHER },
+    Option.{ .name = "popup", .kind = POPUP },
+    Option.{ .name = "generichide", .kind = GENERIC_HIDE },
+    Option.{ .name = "elemhide", .kind = ELEMENT_HIDE },
+    Option.{ .name = "genericblock", .kind = GENERIC_BLOCK },
+}
+
+// Where LINE's options start (after the last `$` that a name follows), or
+// its end when it has none.
+fn optionsAt(line: []const u8) -> usize {
+    var at = line.length
+    while at > 0 {
+        at -= 1
+        if line[at] != 36 { continue }
+        var name = at + 1
+        if name < line.length && line[name] == 126 { name += 1 }
+        const first = name
+        while name < line.length && (isWord(line[name]) || line[name] == 45) && line[name] != 37 { name += 1 }
+        if name > first && (name == line.length || line[name] == 44 || line[name] == 61) { return at + 1 }
+    }
+    return line.length
+}
+
+fn addRule(set: *Set, text: []const u8, startIn: usize, end: usize) -> bool {
+    var start = startIn
+    const allow = end > start + 2 && text[start] == 64 && text[start + 1] == 64
+    if allow { start += 2 }
+    var rule = Rule.{ .at = 0, .length = 0, .flags = 0, .kinds = 0, .domains = 0, .domainsLength = 0, .next = 0 }
+    const line = text[start..end]
+    const options = optionsAt(line)
+    var not: u32 = 0
+    var at = options
+    while at < line.length {
+        var stop = at
+        while stop < line.length && line[stop] != 44 { stop += 1 }
+        var option = line[at..stop]
+        const no = option.length > 0 && option[0] == 126
+        if no { option = option[1..option.length] }
+        var kind: u32 = 0
+        for known in KINDS {
+            if std.text.same(option, known.name) { kind = known.kind }
+        }
+        if kind != 0 {
+            if no { not |= kind } else { rule.kinds |= kind }
+        } else if std.text.same(option, "third-party") || std.text.same(option, "3p") {
+            rule.flags |= if no { FIRST } else { THIRD }
+        } else if std.text.same(option, "first-party") || std.text.same(option, "1p") {
+            rule.flags |= if no { THIRD } else { FIRST }
+        } else if std.text.same(option, "document") || std.text.same(option, "doc") {
+            // (A rule that blocks pages themselves is for addresses typed
+            // or followed; that is not done. What else it blocks is.)
+            if !no && allow { rule.kinds |= DOCUMENT }
+            if !no && !allow && option.length == line.length - options { rule.kinds |= LOADS }
+        } else if std.text.startsWith(option, "domain=") || std.text.startsWith(option, "from=") {
+            const from: usize = if option[0] == 100 { 7 } else { 5 }
+            rule.domains = @intCast(u32, start + at + from)
+            rule.domainsLength = @intCast(u32, option.length - from)
+        } else if std.text.same(option, "match-case") {
+            rule.flags |= CASE
+        } else if std.text.same(option, "important") {
+            rule.flags |= IMPORTANT
+        } else if (std.text.startsWith(option, "redirect=") || std.text.startsWith(option, "rewrite=")) && !allow {
+            // (An empty answer in the load's place: here it fails.)
+            kind = 0
+        } else if option.length > 0 {
+            set.*.skipped += 1
+            return true
+        }
+        at = stop + 1
+    }
+    if not != 0 { rule.kinds |= LOADS & ~not }
+    if rule.kinds == 0 { rule.kinds = LOADS }
+    var first: usize = 0
+    var last = if options < line.length { options - 1 } else if line[line.length - 1] == 36 { line.length - 1 } else { line.length }
+    if last > first + 1 && line[first] == 47 && line[last - 1] == 47 {
+        set.*.skipped += 1
+        return true
+    }
+    if std.text.startsWith(line, "||") {
+        rule.flags |= AT_HOST
+        first = 2
+    } else if last > 0 && line[0] == 124 {
+        rule.flags |= AT_START
+        first = 1
+    }
+    if last > first && line[last - 1] == 124 {
+        rule.flags |= AT_END
+        last -= 1
+    }
+    while first < last && line[first] == 42 {
+        rule.flags &= ~(AT_HOST | AT_START)
+        first += 1
+    }
+    while last > first && line[last - 1] == 42 {
+        rule.flags &= ~AT_END
+        last -= 1
+    }
+    // (A pattern of nothing holds for every address: only with a site it is
+    // for, and never for a page whole.)
+    if last == first && rule.domains == 0 {
+        set.*.skipped += 1
+        return true
+    }
+    rule.at = @intCast(u32, start + first)
+    rule.length = @intCast(u32, last - first)
+    if allow { return file(set, &set.*.allows, text, rule) }
+    if (rule.kinds & POPUP) != 0 && !file(set, &set.*.popups, text, rule) { return false }
+    return if (rule.kinds & LOADS) != 0 { file(set, &set.*.blocks, text, rule) } else { true }
+}
+
+const COMMON: [14][]const u8 = [14][]const u8{ "com", "www", "http", "https", "net", "org", "html", "js", "php", "de", "co", "css", "gif", "png" }
+
+// RULE filed under its host, its best word, or among those without one.
+fn file(set: *Set, side: *Side, text: []const u8, ruleIn: Rule) -> bool {
+    var rule = ruleIn
+    const pattern = text[@intCast(usize, rule.at)..@intCast(usize, rule.at + rule.length)]
+    const number = @intCast(u32, set.*.rules.count() + 1)
+    var host: usize = 0
+    while host < pattern.length && isHost(pattern[host]) { host += 1 }
+    if (rule.flags & AT_HOST) != 0 && host > 0 && host < pattern.length && (pattern[host] == 47 || pattern[host] == 94 || pattern[host] == 58) {
+        const slot = place(&side.*.hosts, nameHash(pattern[0..host]))
+        if slot == null { return false }
+        // (A bare host says all a blocking rule could; the exceptions and
+        // the windows' rules have no bare ones.)
+        if (slot.?.*.value & PLAIN) != 0 { return true }
+        rule.next = slot.?.*.value
+        slot.?.*.value = number
+        return set.*.rules.append(rule)
+    }
+    var best: usize = 0
+    var bestLength: usize = 0
+    var at: usize = 0
+    while at < pattern.length {
+        if !isWord(pattern[at]) {
+            at += 1
+            continue
+        }
+        const from = at
+        while at < pattern.length && isWord(pattern[at]) { at += 1 }
+        const open = if from == 0 { (rule.flags & (AT_HOST | AT_START)) == 0 } else { pattern[from - 1] == 42 }
+        const ends = if at == pattern.length { (rule.flags & AT_END) == 0 } else { pattern[at] == 42 }
+        var length = at - from
+        for common in COMMON {
+            if std.text.same(pattern[from..at], common) { length = 1 }
+        }
+        if !open && !ends && length > bestLength {
+            best = from
+            bestLength = length
+            if length == 1 { bestLength = 1 }
+        }
+    }
+    if bestLength > 0 {
+        var end = best
+        while end < pattern.length && isWord(pattern[end]) { end += 1 }
+        const slot = place(&side.*.words, wordHash(pattern[best..end]))
+        if slot == null { return false }
+        rule.next = slot.?.*.value
+        slot.?.*.value = number
+        return set.*.rules.append(rule)
+    }
+    return side.*.loose.append(number - 1) && set.*.rules.append(rule)
+}
+
+fn isSimple(selector: []const u8) -> bool {
+    if selector.length < 2 || (selector[0] != 35 && selector[0] != 46) { return false }
+    if selector[1] >= 48 && selector[1] <= 57 { return false }
+    for byte in selector[1..selector.length] {
+        if !(isHost(byte) && byte != 46) { return false }
+    }
+    return selector[1] != 45 || (selector.length > 2 && !(selector[2] >= 48 && selector[2] <= 57))
+}
+
+// Whether a selector is one of CSS (the others' words for the texts and the
+// looks of elements, scripts put in) and holds no more than a selector.
+fn isSelector(selector: []const u8) -> bool {
+    if selector.length == 0 || selector[0] == 43 || selector[0] == 94 { return false }
+    const words: [9][]const u8 = [9][]const u8{ ":-abp-", ":has-text(", ":matches-", ":upward(", ":xpath(", ":remove(", ":style(", ":contains(", ":min-text-" }
+    for word in words {
+        if std.text.contains(selector, word) { return false }
+    }
+    // (A brace or a comment outside of quotes would end the rule it is put
+    // in.)
+    var quote: u8 = 0
+    var index: usize = 0
+    while index < selector.length {
+        const byte = selector[index]
+        if byte == 92 {
+            index += 2
+            continue
+        }
+        if quote != 0 {
+            if byte == quote { quote = 0 }
+        } else if byte == 34 || byte == 39 {
+            quote = byte
+        } else if byte == 123 || byte == 125 || byte == 59 || (byte == 47 && index + 1 < selector.length && selector[index + 1] == 42) {
+            return false
+        }
+        index += 1
+    }
+    return quote == 0 && index == selector.length
+}
+
+fn addHide(set: *Set, text: []const u8, start: usize, domainsEnd: usize, selectorIn: usize, end: usize, shown: bool) -> bool {
+    var selector = selectorIn
+    while selector < end && text[selector] <= 32 { selector += 1 }
+    if !isSelector(text[selector..end]) {
+        set.*.skipped += 1
+        return true
+    }
+    const number = @intCast(u32, set.*.hides.count())
+    const hide = Hide.{
+        .at = @intCast(u32, selector),
+        .length = @intCast(u32, end - selector),
+        .domains = @intCast(u32, start),
+        .domainsLength = @intCast(u32, domainsEnd - start),
+        .shown = shown,
+    }
+    if domainsEnd == start && shown {
+        const slot = place(&set.*.shownHashes, wordHash(text[selector..end]))
+        if slot == null { return false }
+        slot.?.*.value = 1
+        return true
+    }
+    if !set.*.hides.append(hide) { return false }
+    if domainsEnd == start { return if isSimple(text[selector..end]) { set.*.simple.append(number) } else { set.*.others.append(number) } }
+    var named = false
+    var at = start
+    while at < domainsEnd {
+        var stop = at
+        while stop < domainsEnd && text[stop] != 44 { stop += 1 }
+        if stop > at && text[at] != 126 {
+            named = true
+            // (google.*: filed as google.)
+            const all = stop > at + 2 && text[stop - 1] == 42 && text[stop - 2] == 46
+            const slot = place(&set.*.hideHosts, nameHash(text[at..if all { stop - 2 } else { stop }]))
+            if slot == null { return false }
+            const next = slot.?.*.value
+            slot.?.*.value = @intCast(u32, set.*.links.count() + 1)
+            if !set.*.links.append(Link.{ .hide = number, .next = next }) { return false }
+        }
+        at = stop + 1
+    }
+    return if named { true } else { set.*.but.append(number) }
+}
+
+// ---------------------------------------------------------------------------
+// Asking
+
+// ADDRESS's host (between its scheme, a user's name and a port), empty when
+// it has none.
+pub fn hostOf(address: []const u8) -> []const u8 {
+    var start: usize = 0
+    while start < address.length && address[start] != 58 {
+        if !(isWord(address[start]) || address[start] == 43 || address[start] == 45 || address[start] == 46) { return address[0..0] }
+        start += 1
+    }
+    if start + 2 >= address.length || address[start + 1] != 47 || address[start + 2] != 47 { return address[0..0] }
+    start += 3
+    var end = start
+    while end < address.length && address[end] != 47 && address[end] != 63 && address[end] != 35 {
+        if address[end] == 64 { start = end + 1 }
+        end += 1
+    }
+    if start < end && address[start] == 91 { return address[start..end] }
+    var colon = start
+    while colon < end && address[colon] != 58 { colon += 1 }
+    return address[start..colon]
+}
+
+// Whether HOST is NAME or lies under it.
+fn isUnder(host: []const u8, name: []const u8) -> bool {
+    if name.length == 0 || host.length < name.length { return false }
+    const from = host.length - name.length
+    var index: usize = 0
+    while index < name.length {
+        if low(host[from + index]) != low(name[index]) { return false }
+        index += 1
+    }
+    return from == 0 || host[from - 1] == 46
+}
+
+// HOST without the suffix names are registered under and its point
+// (www.google for www.google.co.uk).
+fn withoutSuffix(host: []const u8) -> []const u8 {
+    const start = psl.suffixStart(host)
+    return if start == 0 || start > host.length { host[0..0] } else { host[0..start - 1] }
+}
+
+// The part of HOST that is one owner's (example.co.uk).
+fn ownerOf(host: []const u8) -> []const u8 {
+    if host.length == 0 || host[0] == 91 || (host[host.length - 1] >= 48 && host[host.length - 1] <= 57) { return host }
+    const start = psl.registrableStart(host)
+    return if start >= host.length { host } else { host[start..host.length] }
+}
+
+// Whether a page of HOST is one that DOMAINS (names apart by SEPARATOR, ~
+// before one it is not for) means: the longest name that it lies under
+// says; without one it is when no name says what it is for.
+fn isMeant(domains: []const u8, separator: u8, host: []const u8) -> bool {
+    var says = true
+    var longest: usize = 0
+    var at: usize = 0
+    while at < domains.length {
+        var stop = at
+        while stop < domains.length && domains[stop] != separator { stop += 1 }
+        const no = domains[at] == 126
+        const name = domains[if no { at + 1 } else { at }..stop]
+        const all = name.length > 2 && name[name.length - 1] == 42 && name[name.length - 2] == 46
+        const under = if all { isUnder(withoutSuffix(host), name[0..name.length - 2]) } else { isUnder(host, name) }
+        if under && name.length > longest {
+            longest = name.length
+            says = !no
+        } else if longest == 0 && !no {
+            says = false
+        }
+        at = stop + 1
+    }
+    return says
+}
+
+// A load: its address, where its host is in that, the host of the page it
+// is for, what it is, and whether it is another site's (asked for once).
+const Load = struct {
+    address: []const u8
+    hostStart: usize
+    hostEnd: usize
+    page: []const u8
+    kind: u32
+    party: u32
+    // The page has no use for the rules for all pages.
+    onlyMeant: bool
+}
+
+fn partyOf(load: *Load) -> u32 {
+    if load.*.party == 0 {
+        const a = ownerOf(load.*.address[load.*.hostStart..load.*.hostEnd])
+        const b = ownerOf(load.*.page)
+        load.*.party = if a.length == b.length && isUnder(a, b) { FIRST } else { THIRD }
+    }
+    return load.*.party
+}
+
+// The end of PATTERN (no * in it) laid on ADDRESS at FROM, or nothing.
+fn laid(pattern: []const u8, address: []const u8, from: usize, exact: bool) -> ?usize {
+    var at = from
+    var index: usize = 0
+    while index < pattern.length {
+        const byte = pattern[index]
+        if byte == 94 {
+            if at < address.length {
+                if !isSeparator(address[at]) { return null }
+                at += 1
+            } else if index + 1 != pattern.length {
+                return null
+            }
+        } else {
+            if at >= address.length { return null }
+            if address[at] != byte && (exact || low(address[at]) != low(byte)) { return null }
+            at += 1
+        }
+        index += 1
+    }
+    return at
+}
+
+// PATTERN after its first piece (from REST on) laid on ADDRESS from AT on:
+// each piece where it first fits, the last one at the end when ATEND.
+fn restFits(pattern: []const u8, rest: usize, address: []const u8, atIn: usize, exact: bool, atEnd: bool) -> bool {
+    var at = atIn
+    var start = rest
+    while start < pattern.length {
+        if pattern[start] == 42 {
+            start += 1
+            continue
+        }
+        var stop = start
+        while stop < pattern.length && pattern[stop] != 42 { stop += 1 }
+        const last = stop == pattern.length && atEnd
+        var found = false
+        while at <= address.length {
+            const end = laid(pattern[start..stop], address, at, exact)
+            if end != null && (!last || end.? == address.length) {
+                at = end.?
+                found = true
+                break
+            }
+            at += 1
+        }
+        if !found { return false }
+        start = stop
+    }
+    return true
+}
+
+fn patternFits(rule: *const Rule, pattern: []const u8, load: *const Load) -> bool {
+    const address = load.*.address
+    const exact = (rule.*.flags & CASE) != 0
+    const atEnd = (rule.*.flags & AT_END) != 0
+    var first: usize = 0
+    while first < pattern.length && pattern[first] != 42 { first += 1 }
+    const whole = first == pattern.length
+    const head = pattern[0..first]
+    var at: usize = if (rule.*.flags & AT_HOST) != 0 { load.*.hostStart } else { 0 }
+    while at <= address.length {
+        const end = laid(head, address, at, exact)
+        if end != null {
+            if whole {
+                if !atEnd || end.? == address.length { return true }
+            } else {
+                return restFits(pattern, first, address, end.?, exact, atEnd)
+            }
+        }
+        if (rule.*.flags & AT_START) != 0 { return false }
+        at += 1
+        if (rule.*.flags & AT_HOST) != 0 {
+            while at < load.*.hostEnd && address[at - 1] != 46 { at += 1 }
+            if at >= load.*.hostEnd { return false }
+        }
+    }
+    return false
+}
+
+fn holds(set: *const Set, rule: *const Rule, load: *Load) -> bool {
+    if (rule.*.kinds & load.*.kind) == 0 { return false }
+    if load.*.onlyMeant && rule.*.domains == 0 { return false }
+    const text = set.*.text.items()
+    if rule.*.domains != 0 && !isMeant(text[@intCast(usize, rule.*.domains)..@intCast(usize, rule.*.domains + rule.*.domainsLength)], 124, load.*.page) { return false }
+    if (rule.*.flags & (THIRD | FIRST)) != 0 && (rule.*.flags & partyOf(load)) == 0 { return false }
+    return patternFits(rule, text[@intCast(usize, rule.*.at)..@intCast(usize, rule.*.at + rule.*.length)], load)
+}
+
+// The first rule from the one numbered VALUE on that holds (its number and
+// one), else 0.
+fn chained(set: *const Set, valueIn: u32, load: *Load, wanted: u32) -> u32 {
+    var value = valueIn
+    while value != 0 {
+        const rule = &set.*.rules.items()[@intCast(usize, value - 1)]
+        if (wanted == 0 || (rule.*.flags & wanted) != 0) && holds(set, rule, load) { return value }
+        value = rule.*.next
+    }
+    return 0
+}
+
+// What of SIDE holds for LOAD: 0 nothing, PLAIN with a bare host's place,
+// or a rule's number and one.
+fn found(set: *const Set, side: *const Side, load: *Load, wanted: u32) -> u32 {
+    const address = load.*.address
+    if side.*.hosts.used != 0 {
+        var hash = SEED
+        var at = load.*.hostEnd
+        while at > load.*.hostStart {
+            at -= 1
+            hash = stepped(hash, address[at])
+            if at != load.*.hostStart && address[at - 1] != 46 { continue }
+            const value = lookup(&side.*.hosts, mixed(hash))
+            if value == 0 { continue }
+            if (value & PLAIN) == 0 {
+                const rule = chained(set, value, load, wanted)
+                if rule != 0 { return rule }
+            } else if wanted == 0 && !load.*.onlyMeant {
+                // (The hash is right; whether the name is, the text says.)
+                const place_ = @intCast(usize, value & ~PLAIN)
+                const length = load.*.hostEnd - at
+                const text = set.*.text.items()
+                if text[place_ + length] == 94 && isUnder(text[place_..place_ + length], address[at..load.*.hostEnd]) { return value }
+            }
+        }
+    }
+    if side.*.words.used != 0 {
+        var at: usize = 0
+        while at < address.length {
+            if !isWord(address[at]) {
+                at += 1
+                continue
+            }
+            var hash = SEED
+            while at < address.length && isWord(address[at]) {
+                hash = stepped(hash, address[at])
+                at += 1
+            }
+            const rule = chained(set, lookup(&side.*.words, mixed(hash)), load, wanted)
+            if rule != 0 { return rule }
+        }
+    }
+    for number in side.*.loose.items() {
+        const rule = &set.*.rules.items()[@intCast(usize, number)]
+        if (wanted == 0 || (rule.*.flags & wanted) != 0) && holds(set, rule, load) { return number + 1 }
+    }
+    return 0
+}
+
+fn loadOf(address: []const u8, page: []const u8, kind: u32) -> Load {
+    const host = hostOf(address)
+    const start = if host.length == 0 { 0 } else { @intFromPtr(host.pointer) - @intFromPtr(address.pointer) }
+    // (Nothing is said so far behind in an address that a rule asks for.)
+    return Load.{
+        .address = address[0..if address.length > 4096 { 4096 } else { address.length }],
+        .hostStart = start,
+        .hostEnd = start + host.length,
+        .page = hostOf(page),
+        .kind = kind,
+        .party = 0,
+        .onlyMeant = false,
+    }
+}
+
+// Whether the load of ADDRESS, a KIND, for the page (or the frame) at PAGE
+// is not to be made. SAYS is what pageSays said of the tab's page.
+pub fn blocks(set: *const Set, address: []const u8, page: []const u8, kind: u32, says: u32) -> bool {
+    if (says & DOCUMENT) != 0 { return false }
+    var load = loadOf(address, page, kind)
+    if load.hostEnd == load.hostStart || load.hostEnd > load.address.length { return false }
+    load.onlyMeant = (says & GENERIC_BLOCK) != 0
+    const rule = found(set, if kind == POPUP { &set.*.popups } else { &set.*.blocks }, &load, 0)
+    if rule == 0 { return false }
+    if (rule & PLAIN) == 0 && (set.*.rules.items()[@intCast(usize, rule - 1)].flags & IMPORTANT) != 0 { return true }
+    load.onlyMeant = false
+    return found(set, &set.*.allows, &load, 0) == 0
+}
+
+// What the exceptions say of the page at ADDRESS whole: DOCUMENT,
+// GENERIC_HIDE, ELEMENT_HIDE and GENERIC_BLOCK, or none of them.
+pub fn pageSays(set: *const Set, address: []const u8) -> u32 {
+    var says: u32 = 0
+    var load = loadOf(address, address, DOCUMENT)
+    if load.hostEnd == load.hostStart || load.hostEnd > load.address.length { return 0 }
+    const kinds: [4]u32 = [4]u32{ DOCUMENT, GENERIC_HIDE, ELEMENT_HIDE, GENERIC_BLOCK }
+    for kind in kinds {
+        load.kind = kind
+        if found(set, &set.*.allows, &load, 0) != 0 { says |= kind }
+    }
+    return says
+}
+
+// ---------------------------------------------------------------------------
+// Elements not shown, as CSS
+
+const HIDDEN: []const u8 = "{display:none!important}\n"
+
+fn selectorOf(set: *const Set, number: u32) -> []const u8 {
+    const hide = &set.*.hides.items()[@intCast(usize, number)]
+    return set.*.text.items()[@intCast(usize, hide.*.at)..@intCast(usize, hide.*.at + hide.*.length)]
+}
+
+// The style sheet for all pages into INTO, without the selectors whose
+// hashes are in LESS (null: all of them).
+pub fn generic(set: *const Set, less: ?*const Table, into: *Bytes) -> bool {
+    var inRule: usize = 0
+    for number in set.*.simple.items() {
+        const selector = selectorOf(set, number)
+        const hash = wordHash(selector)
+        if lookup(&set.*.shownHashes, hash) != 0 || (less != null && lookup(less.?, hash) != 0) { continue }
+        if inRule > 0 && !into.*.append(44) { return false }
+        if !into.*.appendSlice(selector) { return false }
+        inRule += 1
+        if inRule == 512 {
+            if !into.*.appendSlice(HIDDEN) { return false }
+            inRule = 0
+        }
+    }
+    if inRule > 0 && !into.*.appendSlice(HIDDEN) { return false }
+    // (Each in a rule of its own: one that WebCore does not read takes no
+    // other with it.)
+    for number in set.*.others.items() {
+        const selector = selectorOf(set, number)
+        const hash = wordHash(selector)
+        if lookup(&set.*.shownHashes, hash) != 0 || (less != null && lookup(less.?, hash) != 0) { continue }
+        if !into.*.appendSlice(selector) || !into.*.appendSlice(HIDDEN) { return false }
+    }
+    return true
+}
+
+// What is filed under the names HOST lies under and meant for it: into
+// SHOWN (hashes of selectors) what is shown, or (SHOWN null) into INTO what
+// is hidden and not in LESS.
+fn gather(set: *const Set, name: []const u8, host: []const u8, shown: ?*Table, less: *const Table, into: *Bytes) -> void {
+    if set.*.hideHosts.used == 0 { return }
+    const text = set.*.text.items()
+    var hash = SEED
+    var at = name.length
+    while at > 0 {
+        at -= 1
+        hash = stepped(hash, name[at])
+        if at != 0 && name[at - 1] != 46 { continue }
+        var value = lookup(&set.*.hideHosts, mixed(hash))
+        while value != 0 {
+            const link = &set.*.links.items()[@intCast(usize, value - 1)]
+            value = link.*.next
+            const hide = &set.*.hides.items()[@intCast(usize, link.*.hide)]
+            if hide.*.shown != (shown != null) || !isMeant(text[@intCast(usize, hide.*.domains)..@intCast(usize, hide.*.domains + hide.*.domainsLength)], 44, host) { continue }
+            const selector = selectorOf(set, link.*.hide)
+            if shown != null {
+                const slot = place(shown.?, wordHash(selector))
+                if slot != null { slot.?.*.value = 1 }
+            } else if lookup(less, wordHash(selector)) == 0 {
+                _ = into.*.appendSlice(selector)
+                _ = into.*.appendSlice(HIDDEN)
+            }
+        }
+    }
+}
+
+// The style sheet for the page at ADDRESS, of which SAYS says what pageSays
+// did, into INTO: what is meant for it. True when the one for all pages
+// (`generic`) goes with it; where the page has some of that shown, INTO has
+// its own instead.
+pub fn hidden(set: *const Set, address: []const u8, says: u32, into: *Bytes) -> bool {
+    if (says & (DOCUMENT | ELEMENT_HIDE)) != 0 { return false }
+    const host = hostOf(address)
+    if host.length == 0 { return false }
+    const base = withoutSuffix(host)
+    var shown = emptyTable()
+    const none = emptyTable()
+    gather(set, host, host, &shown, &none, into)
+    gather(set, base, host, &shown, &none, into)
+    gather(set, host, host, null, &shown, into)
+    gather(set, base, host, null, &shown, into)
+    var wide = (says & GENERIC_HIDE) == 0
+    if wide {
+        const text = set.*.text.items()
+        for number in set.*.but.items() {
+            const hide = &set.*.hides.items()[@intCast(usize, number)]
+            if !isMeant(text[@intCast(usize, hide.*.domains)..@intCast(usize, hide.*.domains + hide.*.domainsLength)], 44, host) { continue }
+            const selector = selectorOf(set, number)
+            if lookup(&shown, wordHash(selector)) != 0 { continue }
+            _ = into.*.appendSlice(selector)
+            _ = into.*.appendSlice(HIDDEN)
+        }
+        if shown.used != 0 {
+            _ = generic(set, &shown, into)
+            wide = false
+        }
+    }
+    shown.slots.clearAndFree()
+    return wide
+}

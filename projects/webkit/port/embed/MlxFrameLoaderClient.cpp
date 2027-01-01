@@ -2,6 +2,8 @@
 #include "config.h"
 #include "MlxFrameLoaderClient.h"
 
+#include "MlxContentFilter.h"
+
 #include "Chrome.h"
 #include "DOMWrapperWorld.h"
 #include "Document.h"
@@ -140,6 +142,7 @@ void MlxFrameLoaderClient::dispatchDidCommitLoad(std::optional<HasInsecureConten
     MLX_TRACE("committed %s", m_loader->frame().document() ? m_loader->frame().document()->url().string().utf8().data() : "(no document)");
     if (m_loader->frame().isMainFrame())
         MlxMemory::pageGone();
+    MlxContentFilter::committed(m_loader->frame());
 }
 
 void MlxFrameLoaderClient::dispatchDidFailProvisionalLoad(const ResourceError& error, WillContinueLoading willContinueLoading, WillInternallyHandleFailure)
@@ -162,7 +165,11 @@ void MlxFrameLoaderClient::dispatchDidFailLoad(const ResourceError& error)
     loadFinished(false);
 }
 
-void MlxFrameLoaderClient::dispatchDidFinishDocumentLoad() { }
+void MlxFrameLoaderClient::dispatchDidFinishDocumentLoad()
+{
+    if (RefPtr document = m_loader->frame().document())
+        MlxContentFilter::parsed(*document);
+}
 
 void MlxFrameLoaderClient::dispatchDidFinishLoad()
 {

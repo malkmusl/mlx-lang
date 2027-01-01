@@ -66,6 +66,8 @@
 #     (Voyager built before: ./mlx build webkit-mlx-voyager. About two
 #     minutes and a half. --keep: the logs and pictures, kept in DIR)
 set -uo pipefail
+# (No ad lists fetched from their server: tools/check_voyager_filters.sh.)
+export VOYAGER_BLOCK_ADS=0
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 voyager=$repo_root/mlx-out/webkit/mlx/bin/voyager

@@ -21,6 +21,8 @@
 #     (Voyager built before: ./mlx build webkit-mlx-voyager. Under a
 #     minute: the parts run at the same time.)
 set -uo pipefail
+# (No ad lists fetched from their server: tools/check_voyager_filters.sh.)
+export VOYAGER_BLOCK_ADS=0
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"
 voyager=$repo_root/mlx-out/webkit/mlx/bin/voyager
@@ -135,7 +137,7 @@ start stage
 start film
 start left
 wait
-view=$(sed -n 's/^voyager: title full:none:\([0-9x]*\)$/\1/p' "$work/stage.log" | head -1)
+view=$(sed -n '/^voyager: title full:none:/{s/^voyager: title full:none://p;q}' "$work/stage.log")
 # 1 and 2
 log=$work/stage.log
 says() { grep -qx "voyager: title $1" "$log" || fail "$2 (no title $1)"; }

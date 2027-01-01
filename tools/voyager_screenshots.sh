@@ -26,6 +26,8 @@
 #     web; VOYAGER=PROGRAM shows that one; KEEP_WORK=1 keeps the work
 #     directory)
 set -euo pipefail
+# (No ad lists fetched from their server: tools/check_voyager_filters.sh.)
+export VOYAGER_BLOCK_ADS=0
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"

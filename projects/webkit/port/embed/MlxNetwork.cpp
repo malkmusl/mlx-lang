@@ -2,6 +2,8 @@
 #include "config.h"
 #include "MlxNetwork.h"
 
+#include "MlxContentFilter.h"
+
 #include "BlobRegistry.h"
 #include "BlobRegistryImpl.h"
 #include "CachedResource.h"
@@ -997,6 +999,11 @@ private:
             return;
         }
         Ref loader = *m_loader;
+        if (MlxContentFilter::blocks(loader, next.url())) {
+            m_loader = nullptr;
+            MlxContentFilter::fail(loader, next.url());
+            return;
+        }
         loader->willSendRequest(WTF::move(next), response, [loader, redirects = m_redirects](ResourceRequest&& request) mutable {
             if (request.isNull() || loader->reachedTerminalState())
                 return;

@@ -284,6 +284,51 @@ test pages (`projects/webkit/tests/dark`), none of which has a dark design:
 <tr><td colspan="2"><b>Colours that are the content.</b> Swatches, a palette and a colour picker are left alone; only the page round them is dark.</td></tr>
 </table>
 
+## Ads and trackers
+
+Ads and trackers are blocked from the first start on. What a list names is
+not loaded (scripts, pictures, frames, `fetch`, WebSockets, pings, and where
+a load is sent on to), a frame or a picture that was not loaded leaves no
+hole, a window for an ad is not opened, and what a list says is an ad in the
+page itself is not shown.
+
+The shield at the toolbar's right end says how many loads of the page were
+blocked. A click leaves this site alone (the shield is then an outline) and
+loads the page again, another blocks there again; Ctrl+Shift+A does so for
+all sites. A site that asks for its ads (bild.de goes to a page of its own
+that says so) is for that click. Both are kept in
+`~/.config/mlx/voyager.conf`, as for the dark pages above:
+
+```
+block-ads = on
+block-lists = https://easylist.to/easylist/easylist.txt https://example.org/mine.txt
+
+[block-ads]
+example.org = off
+```
+
+The lists are in Adblock Plus' format. Without `block-lists` they are
+EasyList, EasyPrivacy and EasyList Germany (https://easylist.to, some
+120,000 rules for loads and 28,000 for what is shown). They are not part of
+Voyager: it fetches them at its first start and every four days, and keeps
+them in its profile (`~/.local/share/voyager/filters`). Until they are
+there, 45 well-known ad servers are blocked. `own.txt` in that directory is
+for rules of your own.
+
+Left out of a list, and counted nowhere else: rules that are regular
+expressions (35 of the three lists'), and those that need a script or a
+selector no style sheet has (`#?#`, 428), or an option Voyager does not
+know. YouTube's ads come from the hosts its films do, so no rule names them:
+Voyager takes them out of what the page is told of a film, before its
+script reads it (`blocklists.mlx`). That is made for YouTube's pages as they
+are now, and ends when they say it otherwise.
+
+Reading the lists takes some 40 ms on a thread of its own at the start, a
+question 5 µs, the style sheet for all pages 10 ms once. `filters.mlx` reads
+the rules and answers, `filter.h` is the engine's half
+(`tools/check_voyager_filters.sh`). WebKit's own extensions are no part of
+this engine: they live in the process around it that Voyager does without.
+
 ## Form controls in the port's theme
 
 <table>
@@ -382,6 +427,7 @@ naming the engine and the window system (PORT.md, "The user agent").
 | Enter, Escape (in the field) | load the address; give the keys back to the page |
 | Ctrl+Shift+B | fold or open the sidebar |
 | Ctrl+Shift+D | on a dark desktop: darken light pages, or show all as they are |
+| Ctrl+Shift+A | block ads and trackers, or nothing on any site |
 | Alt+Left, Alt+Right | back, forward |
 | Ctrl+C, Ctrl+V | copy, paste (the compositor's clipboard; Ctrl+X too in the address field) |
 | Middle click, Ctrl+click on a link | open it in a tab behind |
@@ -453,6 +499,9 @@ The page also shows `ANGLE_FEATURE_OVERRIDES_*`,
 `MLX_PAINTING=gpu` is a trial: the tiles painted by the card too on our
 own driver, which is not the default there (projects/webkit/PORT.md); the
 line and the page then say "tiles painted by the graphics card".
+`VOYAGER_BLOCK_ADS=0` switches the ad blocker off for a run, whatever
+`voyager.conf` says, and asks no list's server.
+
 `VOYAGER_TRACE=1` says on standard error what Voyager does, among it
 each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N
 failed: URL (DOMAIN CODE: WHY)`, why as the network layer says it

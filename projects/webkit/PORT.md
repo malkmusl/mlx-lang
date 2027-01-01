@@ -794,6 +794,16 @@ order: `willEnterFullscreen`, the promise, the event. A `<video>`'s own way
 (`enterVideoFullscreenForVideoElement`) is turned into the same request.
 Nothing waits for a window that does not answer longer than a second.
 
+What an embedder does not want loaded is asked of it by
+`port/embed/MlxContentFilter.h` (ENABLE_CONTENT_EXTENSIONS is off: its
+compiled lists are the UIProcess's): the loader strategy asks before each
+load of a frame (documents of frames, subresources, fetch, XHR, pings,
+preconnections), MlxNetwork for each address a load is sent on to, the
+WebSocket channel before it connects. Such a load fails as one blocked by a
+content blocker; the `<iframe>` or `<img>` it was for gets `display: none`,
+also where the preload scanner asked before the element was there. Voyager's
+ad blocker (projects/voyager/README.md) is the one that answers.
+
 What lazy loading costs here: pictures arrive while the page is
 scrolled, not before, and the one observer of all waiting pictures (258
 on bild.de) is asked at every rendering update. On bild.de's recording,

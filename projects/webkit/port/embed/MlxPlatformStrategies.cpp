@@ -24,9 +24,17 @@
 #include "ResourceResponse.h"
 #include "SharedBuffer.h"
 #include "SubresourceLoader.h"
+#include "port/embed/MlxContentFilter.h"
 #include "port/embed/MlxNetwork.h"
 #include "port/embed/MlxSchemeHandler.h"
+#include "CSSPropertyNames.h"
+#include "CSSValueKeywords.h"
+#include "CachedImage.h"
 #include "Document.h"
+#include "ElementChildIteratorInlines.h"
+#include "HTMLFrameOwnerElement.h"
+#include "HTMLImageElement.h"
+#include "TypedElementDescendantIteratorInlines.h"
 #include "OriginAccessPatterns.h"
 #include "ProcessCapabilities.h"
 #include "ProcessWarming.h"
@@ -35,7 +43,9 @@
 #include "port/MlxWebPort.h"
 #include "port/platform/graphics/mlx/MlxSkiaPipeline.h"
 #include "port/platform/graphics/mlx/MlxSkiaRoutines.h"
+#include <wtf/HashSet.h>
 #include <wtf/RunLoop.h>
+#include <wtf/WeakHashMap.h>
 #include <wtf/text/CString.h>
 
 namespace WebCore {
@@ -55,6 +65,149 @@ static ResourceError errorFor(const URL& url, int code, ASCIILiteral description
 {
     return ResourceError(errorDomainWebKitInternal, code, url, description, type);
 }
+
+// ---------------------------------------------------------------------
+// The embedder's word on loads (MlxContentFilter.h).
+
+namespace MlxContentFilter {
+
+static Question& question()
+{
+    static NeverDestroyed<Question> question;
+    return question;
+}
+
+void set(Question&& asked) { question() = WTF::move(asked); }
+
+static Function<void(LocalFrame&)>& committedCallback()
+{
+    static NeverDestroyed<Function<void(LocalFrame&)>> callback;
+    return callback;
+}
+
+void setCommitted(Function<void(LocalFrame&)>&& callback) { committedCallback() = WTF::move(callback); }
+
+void committed(LocalFrame& frame)
+{
+    if (committedCallback())
+        committedCallback()(frame);
+}
+
+bool blocks(Document* document, const URL& url, Kind kind)
+{
+    return document && question() && question()(*document, url, kind);
+}
+
+static Kind kindOf(const CachedResource* resource)
+{
+    if (!resource)
+        return Other;
+    switch (resource->type()) {
+    case CachedResource::Type::MainResource:
+        return Subdocument;
+    case CachedResource::Type::ImageResource:
+    case CachedResource::Type::Icon:
+    case CachedResource::Type::SVGDocumentResource:
+        return Image;
+    case CachedResource::Type::CSSStyleSheet:
+#if ENABLE(XSLT)
+    case CachedResource::Type::XSLStyleSheet:
+#endif
+        return Stylesheet;
+    case CachedResource::Type::Script:
+        return Script;
+    case CachedResource::Type::FontResource:
+    case CachedResource::Type::SVGFontResource:
+        return Font;
+    case CachedResource::Type::MediaResource:
+#if ENABLE(VIDEO)
+    case CachedResource::Type::TextTrackResource:
+#endif
+        return Media;
+    case CachedResource::Type::JSON:
+    case CachedResource::Type::RawResource:
+        return Request;
+    case CachedResource::Type::Beacon:
+    case CachedResource::Type::Ping:
+        return Ping;
+    default:
+        return Other;
+    }
+}
+
+bool blocks(ResourceLoader& loader, const URL& url)
+{
+    RefPtr frame = loader.frame();
+    if (!frame || !question())
+        return false;
+    Kind kind = kindOf(protect(loader.cachedResource()).get());
+    if (kind != Subdocument)
+        return blocks(protect(frame->document()).get(), url, kind);
+    // (The page itself is the user's.)
+    RefPtr parent = dynamicDowncast<LocalFrame>(frame->tree().parent());
+    return parent && blocks(protect(parent->document()).get(), url, kind);
+}
+
+ResourceError blockedError(const URL& url) { return errorFor(url, blockedCode, "The URL was blocked by a content blocker"_s); }
+
+// The pictures not loaded for a document that is being read: most are asked
+// for before their elements are there (the preload scanner's), and an
+// element that comes later finds a picture that failed.
+static WeakHashMap<Document, HashSet<String>, WeakPtrImplWithEventTargetData>& pictures()
+{
+    static NeverDestroyed<WeakHashMap<Document, HashSet<String>, WeakPtrImplWithEventTargetData>> pictures;
+    return pictures;
+}
+
+static void hide(StyledElement& element) { element.setInlineStyleProperty(CSSPropertyDisplay, CSSValueNone, IsImportant::Yes); }
+
+static void hidePictures(Document& document)
+{
+    auto found = pictures().find(document);
+    if (found == pictures().end())
+        return;
+    Vector<Ref<HTMLImageElement>> images;
+    for (Ref image : descendantsOfType<HTMLImageElement>(document)) {
+        auto& address = image->currentURL().string();
+        if (!address.isEmpty() && found->value.contains(address))
+            images.append(image);
+    }
+    for (auto& image : images)
+        hide(image);
+}
+
+void parsed(Document& document)
+{
+    hidePictures(document);
+    pictures().remove(document);
+}
+
+void fail(ResourceLoader& loader, const URL& url)
+{
+    if (loader.reachedTerminalState())
+        return;
+    RefPtr frame = loader.frame();
+    CachedResourceHandle<CachedResource> resource = loader.cachedResource();
+    // (The address the element has: the load may have been sent on.)
+    String asked = resource ? resource->url().string() : String();
+    loader.didFail(blockedError(url));
+    if (!frame || !resource)
+        return;
+    if (resource->type() == CachedResource::Type::MainResource) {
+        if (RefPtr<StyledElement> owner = frame->ownerElement())
+            hide(*owner);
+        return;
+    }
+    RefPtr document = frame->document();
+    if (resource->type() != CachedResource::Type::ImageResource || !document || asked.isEmpty())
+        return;
+    pictures().ensure(*document, [] { return HashSet<String> { }; }).iterator->value.add(asked);
+    hidePictures(*document);
+    if (!document->parsing())
+        pictures().remove(*document);
+}
+
+} // namespace MlxContentFilter
 
 // A file: URL's file, read whole by the Mlx side (std.fs) and given to the
 // loader as WebKit2's WebResourceLoader gives the network process's: the
@@ -270,6 +423,12 @@ public:
             return;
         }
         if (MlxNetwork::handles(url)) {
+            if (MlxContentFilter::blocks(loader, url)) {
+                RunLoop::mainSingleton().dispatch([loader = Ref { loader }] {
+                    MlxContentFilter::fail(loader, loader->request().url());
+                });
+                return;
+            }
             MlxNetwork::load(loader);
             return;
         }
@@ -286,6 +445,10 @@ public:
     void loadResourceSynchronously(FrameLoader& frameLoader, ResourceLoaderIdentifier, const ResourceRequest& request, ClientCredentialPolicy, const FetchOptions&, const HTTPHeaderMap&, ResourceError& error, ResourceResponse& response, Vector<uint8_t>& data) override
     {
         if (MlxNetwork::handles(request.url())) {
+            if (MlxContentFilter::blocks(protect(frameLoader.frame().document()).get(), request.url(), MlxContentFilter::Request)) {
+                error = MlxContentFilter::blockedError(request.url());
+                return;
+            }
             MlxNetwork::loadSynchronously(request, error, response, data);
             return;
         }
@@ -334,6 +497,10 @@ public:
             completionHandler(errorFor(request.url(), cannotShowURLCode, "Only http: and https: URLs are pinged"_s), { });
             return;
         }
+        if (MlxContentFilter::blocks(protect(frame.document()).get(), request.url(), MlxContentFilter::Ping)) {
+            completionHandler(MlxContentFilter::blockedError(request.url()), { });
+            return;
+        }
         Ping::start(frame, request, originalHeaders, options, WTF::move(completionHandler));
     }
 
@@ -347,6 +514,11 @@ public:
             return;
         }
         RefPtr document = frameLoader.frame().document();
+        if (MlxContentFilter::blocks(document.get(), request.url(), MlxContentFilter::Script)) {
+            if (completionHandler)
+                completionHandler(MlxContentFilter::blockedError(request.url()));
+            return;
+        }
         request.setFirstPartyForCookies(asFirstParty == ShouldPreconnectAsFirstParty::Yes || !document ? request.url() : document->firstPartyForCookies());
         MlxNetwork::preconnect(request);
     }
