@@ -242,7 +242,8 @@ and the line of the declaration it reads, `mlx4` the phase and the module
 it lowers, the build runner the step it checks, starts or finishes.
 `std.wayland.crash.watch(display)`
 (`std/src/wayland/crash.mlx`) makes a Wayland client's failed connection
-such a failure (`tools/check_crash_report.sh` holds every client to it).
+such a failure (`tools/check_crash_report.sh` holds clients in `projects/`,
+`examples/` and `tools/` to it).
 The handler's own values come from the compiler's value arena too: when a
 program crashed because that arena is full, it takes room of its own and
 says so ("the values' arena is full"). In brixOS, which has no
