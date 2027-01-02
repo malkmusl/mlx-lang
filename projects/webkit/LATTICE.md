@@ -301,6 +301,8 @@ DIR` ranks what the functions held back wait for.
 
 ### Where ANGLE stands
 
+To recover an ANGLE translation from missing Vulkan or SPIR-V headers, run `./mlx build vulkan spirv` from the repository root and rerun the translation.
+
 `tools/lattice_translate.sh --compile` translates every unit the build
 compiles of ANGLE (projects/webkit/lists/angle*.txt: 337 units, 397,199
 lines of C++ without the headers) and the C++ library's four units
