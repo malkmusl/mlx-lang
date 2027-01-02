@@ -811,7 +811,13 @@ it have a cookie jar and local storage of the page's site ("Storage"), the
 Referer says the page's site only and `Sec-GPC: 1` goes with it
 (MlxNetwork), `setGlobalPrivacyControlEnabled` and WebCore's
 `FingerprintingProtections` are set when the main frame commits (the screen's
-size, noise in a canvas that is read back), an `<a ping>` is not sent. ITP's
+size, noise in a canvas that is read back), an `<a ping>` is not sent. Where
+a frame goes the embedder may change (`setPlain`: Voyager takes what an
+address says of who follows it out): it is asked when the frame's loader is
+made (MlxFrameLoaderClient, with the page that leads there) and for each
+address a server sends the page on to, before the content filter and WebCore
+are (MlxNetwork, with the address that sent it on, so that a site which sends
+a page on to itself keeps what it put there; not after the eighth). ITP's
 own bookkeeping is the network process's and not in the port; nothing here
 learns from what the user visits. ENABLE_CACHE_PARTITIONING is on in one
 file, `platform/network/mlx/ResourceRequestBaseMlx.cpp` in the place of
@@ -2805,7 +2811,9 @@ two directories.
   goes into a jar of the page's site, kept in a table of its own with that
   site (`moz_partitioned`, CHIPS' partitioned cookies for all of them).
   SameSite follows RFC 6265bis by what WebCore says of the request
-  (`isSameSite`, `isTopSite`), across redirects too; a cookie without the
+  (`isSameSite`, `isTopSite`), across redirects too, but a site's `http:` and
+  `https:` addresses are one site's (WebCore has them for two after a
+  redirect; MlxNetwork says so again), as for the cookies; one without the
   attribute is kept as such and not taken to be Lax, as WebKit has it.
 - **The HTTP cache** is in "Network".
 

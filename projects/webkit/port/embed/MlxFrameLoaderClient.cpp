@@ -88,11 +88,13 @@ void MlxFrameLoaderClient::loadFinished(bool succeeded)
 
 Ref<DocumentLoader> MlxFrameLoaderClient::createDocumentLoader(ResourceRequest&& request, SubstituteData&& substituteData, ResourceRequest&& originalRequest)
 {
+    MlxPrivacy::willGo(protect(m_loader->frame()), request);
     return DocumentLoader::create(WTF::move(request), WTF::move(substituteData), WTF::move(originalRequest));
 }
 
 Ref<DocumentLoader> MlxFrameLoaderClient::createDocumentLoader(ResourceRequest&& request, SubstituteData&& substituteData)
 {
+    MlxPrivacy::willGo(protect(m_loader->frame()), request);
     return DocumentLoader::create(WTF::move(request), WTF::move(substituteData), { });
 }
 
@@ -115,7 +117,7 @@ bool MlxFrameLoaderClient::shouldUseCredentialStorage(DocumentLoader*, ResourceL
 void MlxFrameLoaderClient::dispatchWillSendRequest(DocumentLoader*, ResourceLoaderIdentifier, ResourceRequest& request, const ResourceResponse&)
 {
     MLX_TRACE("dispatchWillSendRequest");
-    MlxPrivacy::willSend(protect(m_loader->frame()).ptr(), request);
+    MlxPrivacy::willSend(request);
 }
 void MlxFrameLoaderClient::dispatchDidReceiveAuthenticationChallenge(DocumentLoader*, ResourceLoaderIdentifier, const AuthenticationChallenge&) { }
 #if USE(PROTECTION_SPACE_AUTH_CALLBACK)

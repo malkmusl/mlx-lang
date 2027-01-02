@@ -49,6 +49,7 @@
 #include "HTMLElement.h"
 #include "HTMLVideoElement.h"
 #include "FrameSelection.h"
+#include "HTMLAnchorElement.h"
 #include "HitTestResult.h"
 #include "HitTestRequest.h"
 #include "Editor.h"
@@ -358,7 +359,6 @@ private:
     // (--no-compositing: the view painted whole, again where it changed.)
     void invalidateContentsAndRootView(const IntRect&) final { m_dirty = true; }
     RefPtr<Page> createWindow(LocalFrame&, const String&, const WindowFeatures&, const NavigationAction&) final;
-    std::pair<URL, DidFilterLinkDecoration> applyLinkDecorationFilteringWithResult(const URL&, LinkDecorationFilteringTrigger) const final;
     void runOpenPanel(LocalFrame&, FileChooser&) final;
 
     GraphicsLayerFactory* graphicsLayerFactory() const final { return m_host ? m_host->graphicsLayerFactory() : nullptr; }
@@ -653,6 +653,8 @@ struct Tab {
     // The page whose link it was opened by (MlxFrameLoaderClient's new
     // window, a middle click).
     URL openedFrom;
+    // The user is being taken to an address of their own (loadInto).
+    bool isTyped { false };
     bool dirty { true };
     int clickCount { 0 };
     MonotonicTime lastPress;
@@ -681,6 +683,7 @@ struct Tab {
     // A link pressed with the middle button or Ctrl: opened in a tab
     // behind on the release (the page sees neither).
     URL heldLink;
+    ReferrerPolicy heldLinkPolicy { ReferrerPolicy::EmptyString };
     MouseButton heldLinkButton { MouseButton::None };
 };
 
@@ -995,29 +998,6 @@ RefPtr<Page> VoyagerChromeClient::createWindow(LocalFrame& opener, const String&
     return tab ? tab->page : nullptr;
 }
 
-// The address a page (or a frame) goes to, asked before anything is sent,
-// and again for each address a server sends it on to: a link's, made plain
-// (VoyagerFilter::plain). Who leads there is the page whose load was sent
-// on, else the one that is shown, else the one that opened this tab.
-std::pair<URL, DidFilterLinkDecoration> VoyagerChromeClient::applyLinkDecorationFilteringWithResult(const URL& url, LinkDecorationFilteringTrigger trigger) const
-{
-    RefPtr frame = m_tab.frame;
-    if (trigger != LinkDecorationFilteringTrigger::Navigation || !frame)
-        return { url, DidFilterLinkDecoration::No };
-    URL from = m_tab.openedFrom;
-    if (RefPtr document = frame->document(); document && document->url().protocolIsInHTTPFamily())
-        from = document->url();
-    if (RefPtr loader = frame->loader().provisionalDocumentLoader()) {
-        if (loader->isRequestFromClientOrUserInput())
-            from = { };
-        else if (auto& requester = loader->triggeringAction().requester(); requester && requester->topOrigin->data().toURL().protocolIsInHTTPFamily())
-            from = requester->topOrigin->data().toURL();
-    }
-    URL plain = VoyagerFilter::singleton().plain(url, from);
-    bool isOther = plain != url;
-    return { WTF::move(plain), isOther ? DidFilterLinkDecoration::Yes : DidFilterLinkDecoration::No };
-}
-
 // A page asks for files: the window shows its chooser (one at a time:
 // a page asking again cancels the one before).
 void VoyagerChromeClient::runOpenPanel(LocalFrame&, FileChooser& chooser)
@@ -1170,6 +1150,7 @@ int loadInto(Tab* tab, const char* target)
         return 0;
     // (The user goes there, no page: what the tab shows is not where from.)
     tab->openedFrom = { };
+    SetForScope isTyped { tab->isTyped, true };
     ResourceRequest request { URL { url } };
     request.setIsSameSite(true);
     FrameLoadRequest load(*tab->frame, WTF::move(request));
@@ -1997,6 +1978,10 @@ static void pointerOnPage(Engine* engine, Tab& onTab, int kind, const IntPoint& 
         auto result = handler.hitTestResultAtPoint(LayoutPoint(position), { HitTestRequest::Type::ReadOnly, HitTestRequest::Type::Active, HitTestRequest::Type::DisallowUserAgentShadowContent });
         URL link = result.absoluteLinkURL();
         if (!link.isEmpty()) {
+            // (What the link itself has said of the Referer, as
+            // HTMLAnchorElement has it.)
+            RefPtr anchor = dynamicDowncast<HTMLAnchorElement>(result.URLElement());
+            tab->heldLinkPolicy = !anchor ? ReferrerPolicy::EmptyString : anchor->hasRel(Relation::NoReferrer) ? ReferrerPolicy::NoReferrer : anchor->referrerPolicy();
             tab->heldLink = link;
             tab->heldLinkButton = buttonOf(button);
             return;
@@ -2012,7 +1997,8 @@ static void pointerOnPage(Engine* engine, Tab& onTab, int kind, const IntPoint& 
             if (RefPtr document = tab->frame->document()) {
                 behind->openedFrom = document->url();
                 FrameLoader::addSameSiteInfoToRequestIfNeeded(request, document.get());
-                request.setHTTPReferrer(SecurityPolicy::generateReferrerHeader(document->referrerPolicy(), link, tab->frame->loader().outgoingReferrerURL(), OriginAccessPatternsForWebProcess::singleton()));
+                if (String referrer = SecurityPolicy::generateReferrerHeader(tab->heldLinkPolicy == ReferrerPolicy::EmptyString ? document->referrerPolicy() : tab->heldLinkPolicy, link, tab->frame->loader().outgoingReferrerURL(), OriginAccessPatternsForWebProcess::singleton()); !referrer.isEmpty())
+                    request.setHTTPReferrer(referrer);
             }
             behind->frame->loader().load(FrameLoadRequest(*behind->frame, WTF::move(request)));
             if (engine->trace)
@@ -2818,12 +2804,21 @@ int main(int argc, char** argv)
         else if (!download.received && download.path.isEmpty())
             fprintf(stderr, "voyager: download of %s as %s\n", download.url.utf8().data(), download.name.utf8().data());
     });
-    VoyagerFilter::singleton().start([](Page& page) -> FilteredPage* {
+    auto tabOf = [](Page* page) -> Tab* {
         for (auto& tab : engine.tabs.values()) {
-            if (tab->page == &page)
-                return &tab->filtered;
+            if (tab->page == page)
+                return tab.get();
         }
         return nullptr;
+    };
+    VoyagerFilter::singleton().start([tabOf](Page& page) -> FilteredPage* {
+        Tab* tab = tabOf(&page);
+        return tab ? &tab->filtered : nullptr;
+    }, [tabOf](LocalFrame& frame, const URL& url, const URL& from) {
+        Tab* tab = tabOf(frame.page());
+        if (tab && frame.isMainFrame() && tab->isTyped)
+            return VoyagerFilter::singleton().plain(url, { });
+        return VoyagerFilter::singleton().plain(url, tab && from.isNull() ? tab->openedFrom : from);
     }, mlxUserAgent("Voyager"_s, voyagerVersion, windowSystem), engine.trace);
     // (What was given is checked now, before a tab is made and a window
     // opens.)

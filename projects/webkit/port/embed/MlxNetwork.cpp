@@ -54,6 +54,8 @@ namespace WebCore {
 static constexpr ASCIILiteral errorDomain = "org.mlx.network"_s;
 // The most redirects a load follows (Fetch's limit).
 static constexpr unsigned maximumRedirects = 20;
+// So many of them have their addresses made plain (MlxPrivacy).
+static constexpr unsigned redirectsMadePlain = 8;
 // What the main thread takes of a body at once.
 static constexpr size_t pieceSize = 256 * 1024;
 // How long the main thread goes on with what the network gave before the
@@ -513,9 +515,16 @@ static ResourceResponse responseFor(const URL& url, const Answer& answer)
     return response;
 }
 
+// Whether the loader's is a frame's page.
+static bool isMainResource(ResourceLoader& loader)
+{
+    RefPtr documentLoader = loader.documentLoader();
+    return documentLoader && documentLoader->mainResourceLoader() == &loader;
+}
+
 // The request a redirect leads to, or a null one when the response is no
-// redirect.
-static ResourceRequest redirected(const ResourceRequest& request, const ResourceResponse& response)
+// redirect. FRAME is the one whose page is asked for, when it is one.
+static ResourceRequest redirected(const ResourceRequest& request, const ResourceResponse& response, LocalFrame* frame = nullptr)
 {
     auto status = response.httpStatusCode();
     if (status != 301 && status != 302 && status != 303 && status != 307 && status != 308)
@@ -526,8 +535,16 @@ static ResourceRequest redirected(const ResourceRequest& request, const Resource
     URL next(request.url(), location);
     if (!next.isValid())
         return { };
+    // (Before anybody is asked about the address: what is blocked, and whose
+    // request it is, is the one's that is gone to.)
+    if (frame)
+        next = MlxPrivacy::plain(*frame, next, request.url());
     ResourceRequest nextRequest = request;
     nextRequest.setURL(WTF::move(next));
+    // (A page of its own, and a download of a link's: its first party is
+    // itself, wherever it is sent on to.)
+    if (request.isTopSite())
+        nextRequest.setFirstPartyForCookies(nextRequest.url());
     // 303 (and 301 and 302 after a POST) are followed by a GET without
     // the body.
     if ((status == 303 && request.httpMethod() != "HEAD"_s) || ((status == 301 || status == 302) && request.httpMethod() == "POST"_s)) {
@@ -549,13 +566,6 @@ static ResourceRequest redirected(const ResourceRequest& request, const Resource
     if (!nextRequest.url().protocolIs("https"_s) && WTF::protocolIs(nextRequest.httpReferrer(), "https"_s))
         nextRequest.clearHTTPReferrer();
     return nextRequest;
-}
-
-// Whether the loader's is a frame's page.
-static bool isMainResource(ResourceLoader& loader)
-{
-    RefPtr documentLoader = loader.documentLoader();
-    return documentLoader && documentLoader->mainResourceLoader() == &loader;
 }
 
 // How a body is given to the page (WebKit2's network process gathers by
@@ -926,7 +936,10 @@ private:
             return;
         }
         auto response = responseFor(m_request.url(), answer);
-        if (auto next = redirected(m_request, response); !next.isNull()) {
+        // (A page that is sent on and on may want back what was taken out of
+        // its address: it gets it then.)
+        RefPtr frame = loader && isMainResource(*loader) && m_redirects < redirectsMadePlain ? loader->frame() : nullptr;
+        if (auto next = redirected(m_request, response, frame.get()); !next.isNull()) {
             discardBody();
             redirect(WTF::move(next), WTF::move(response));
             return;
@@ -1030,9 +1043,19 @@ private:
             MlxContentFilter::fail(loader, next.url());
             return;
         }
-        loader->willSendRequest(WTF::move(next), response, [loader, redirects = m_redirects](ResourceRequest&& request) mutable {
+        // (WebCore has a site's http: and https: pages for two sites, where
+        // cookies have them for one, as redirected does: a page asked for by
+        // http: and sent on to https: would not get its strict ones.)
+        bool isSameSite = !next.isSameSiteUnspecified() && next.isSameSite();
+        loader->willSendRequest(WTF::move(next), response, [loader, isSameSite, redirects = m_redirects](ResourceRequest&& request) mutable {
             if (request.isNull() || loader->reachedTerminalState())
                 return;
+            if (isSameSite && !request.isSameSite()) {
+                request.setIsSameSite(true);
+                // (Loaded again, it is asked for as its loader has it.)
+                if (isMainResource(loader))
+                    protect(loader->documentLoader())->request().setIsSameSite(true);
+            }
             start(WTF::move(loader), request, redirects + 1);
         });
     }

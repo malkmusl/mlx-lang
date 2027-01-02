@@ -339,8 +339,10 @@ trackers are blocked:
 - **Links to another site are made plain**: names like `fbclid`, `gclid` and
   `utm_source` are taken out, and the stops that only note who went where
   (google.com/url, facebook.com/l.php, youtube.com/redirect and others:
-  `links.mlx`) are left out, in an address you type or paste too. A link
-  within one site is left as it is.
+  `links.mlx`) are left out, in an address you type or paste too, and in one
+  that a server sends the page on to. A link within one site is left as it
+  is, and so is a page that a site sends on to itself. Pages that look at the
+  address for your sake, or ask whether you want to go on, are not left out.
 - **The machine is harder to tell from others**: the screen is as large as
   the page, and a canvas that is read back has a little noise, the same on
   one site until Voyager ends. Not on Google's pages, whose sign-in and

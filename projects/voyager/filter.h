@@ -29,6 +29,7 @@
 
 extern "C" {
 uint32_t voyager_site_blocks(const char* url);
+uint32_t voyager_blocks_anywhere();
 void voyager_filters_plan(const char* directory, uintptr_t deliver, uintptr_t context);
 size_t voyager_filters_build(const char* planned, size_t length);
 void voyager_filters_free(size_t set);
@@ -70,7 +71,9 @@ public:
         return filter;
     }
 
-    void start(PageOf&& pageOf, const String& userAgent, bool trace)
+    // PLAINFOR says where a frame that is to go to an address goes (plain,
+    // with the page that leads there: MlxPrivacy.h).
+    void start(PageOf&& pageOf, MlxPrivacy::Plain&& plainFor, const String& userAgent, bool trace)
     {
         m_userAgent = userAgent;
         m_pageOf = WTF::move(pageOf);
@@ -85,8 +88,10 @@ public:
             m_ended = true;
             return;
         }
-        if (m_what & Trackers)
+        if (m_what & Trackers) {
+            MlxPrivacy::setPlain(WTF::move(plainFor));
             MlxPrivacy::set([this](const URL& top) { return !m_ended && (wants(top.string().utf8().data()) & Trackers); });
+        }
         MlxContentFilter::set([this](Document& document, const URL& url, MlxContentFilter::Kind kind) { return blocks(document, url, kind); });
         MlxContentFilter::setCommitted([this](LocalFrame& frame) { begin(frame); });
         MlxFrameLoaderClient::setWindowObjectClearedCallback([this](LocalFrame& frame) {
@@ -104,11 +109,15 @@ public:
         ++m_rules;
         String directory = MlxProfile::dataDirectory();
         auto planned = text([&](auto deliver, auto context) { voyager_filters_plan(directory.isEmpty() ? "" : makeString(directory, "/filters"_s).utf8().data(), deliver, context); });
-        bool others = !m_known || planned != m_planned;
-        m_known = true;
+        m_isOld = m_isOld || planned != m_planned;
         m_planned = WTF::move(planned);
-        if (others && blocksAnywhere())
+        if (!blocksAnywhere())
+            return;
+        // (What was off till now has lists that were not fetched.)
+        if (std::exchange(m_isOld, false))
             build();
+        else
+            refresh();
     }
 
     // Whether a page's load is not to be made.
@@ -142,9 +151,13 @@ public:
         bool isLinked = from.protocolIsInHTTPFamily();
         auto address = url.string().utf8();
         auto source = isLinked ? from.string().utf8() : CString("");
-        if (!(wants(address.data()) & Trackers) || (isLinked && !(wants(source.data()) & Trackers)))
+        // (Of the address, and of one it says it leads to, links.mlx asks.)
+        if (isLinked && !(wants(source.data()) & Trackers))
+            return url;
+        if (!(blocksAnywhere() & Trackers))
             return url;
         take();
+        ready();
         uint32_t changed = 0;
         auto plain = text([&](auto deliver, auto context) { changed = voyager_filters_link(m_set, address.data(), address.length(), source.data(), source.length(), deliver, context); });
         URL target { String::fromUTF8(plain.span()) };
@@ -210,9 +223,8 @@ private:
         return "nothing"_s;
     }
 
-    // (A single site may have it on while the others have it off: then the
-    // lists are read with its first page, not before.)
-    bool blocksAnywhere() const { return wants(""); }
+    // (A single site may have it on while the others have it off.)
+    uint32_t blocksAnywhere() const { return m_ended ? 0 : voyager_blocks_anywhere() & m_what; }
 
     static constexpr int64_t keptFor = 4 * 24 * 60 * 60;
 
@@ -412,7 +424,7 @@ private:
     // every hour (one that does not come is asked for again then).
     void refresh()
     {
-        uint32_t wanted = wants("");
+        uint32_t wanted = blocksAnywhere();
         if (m_fetching || !wanted)
             return;
         for (auto& list : lists()) {
@@ -467,7 +479,8 @@ private:
     bool m_trace { false };
     bool m_ended { false };
     uint32_t m_what { Ads | Trackers };
-    bool m_known { false };
+    // The set was not made of what is planned.
+    bool m_isOld { true };
     CString m_planned;
     // The link last traced as made plain (asked twice for each).
     CString m_told;

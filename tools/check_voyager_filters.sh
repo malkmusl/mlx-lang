@@ -26,6 +26,14 @@
 #      belong. The eye clicked: that site is left alone; Ctrl+Shift+P: no
 #      site's trackers are blocked. block-trackers = off: all of it is as the
 #      pages wanted it.
+#   7. Where a link leads and what goes with it: an address typed loses its
+#      trackers' names before it is asked for the first time; a site that
+#      sends its page on to itself with such a name keeps it; one that sends
+#      on to another site does not. A link of the site's own opened in a tab
+#      behind (the middle button) is the site's own: its SameSite=Strict
+#      cookies go with it, and where it comes from, if the link does not say
+#      otherwise (rel=noreferrer). Trackers blocked again with Ctrl+Shift+P:
+#      their list is fetched then.
 #
 #   tools/check_voyager_filters.sh [--voyager PROGRAM] [--keep DIR]
 #     (Voyager built before: ./mlx build webkit-mlx-voyager. About a
@@ -100,6 +108,8 @@ TRACKERS = """[Adblock Plus 2.0]
 ! The check's list of trackers.
 /track/*
 """
+LINKS = """<!doctype html><title>links</title><style>a{position:fixed;left:0;right:0;height:33%;background:#dde}</style>
+<a href="/says?own" style="top:0">own</a><a href="/says?silent" rel="noreferrer" style="top:33%">silent</a><a href="/out" style="top:66%">out</a>"""
 tests = sys.argv[1].rpartition("/")[0]
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -139,6 +149,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 cookies = ["own=1; Max-Age=3600", "lax=1; Max-Age=3600; SameSite=Lax", "strict=1; Max-Age=3600; SameSite=Strict", "hidden=server; Max-Age=3600; HttpOnly"]
             text = open(tests + path).read().replace("OTHER", other).replace("COOKIE", self.headers.get("Cookie", ""))
             self.give("text/html", text, 200, [("Set-Cookie", cookie) for cookie in cookies])
+        elif path == "/links.html":
+            # (As sites do that count their visitors by their own addresses.)
+            if "utm_source" not in who: self.give("text/plain", "", 302, [("Location", "/links.html?utm_source=direct")])
+            else: self.give("text/html", LINKS, 200, [("Set-Cookie", "strict=1; SameSite=Strict")])
+        elif path == "/out": self.give("text/plain", "", 302, [("Location", "http://localhost:%s/says?other&gclid=7" % self.headers["Host"].rpartition(":")[2])])
+        elif path == "/says":
+            print("said", who, self.headers.get("Cookie"), self.headers.get("Referer"), file=log)
+            self.give("text/html", "<title>says</title>")
         elif path == "/go": self.give("text/plain", "", 302, [("Location", "/ads/after")])
         elif path == "/ads/banner.js": self.give("text/javascript", "banner = 1")
         elif path == "/ads/allowed.js": self.give("text/javascript", "allowed = 1")
@@ -205,10 +223,16 @@ shield="1400 43"
     echo "wait 16000"; echo "pointer $eye"; echo "wait 1500"; echo "shot $work/eye.ppm"; echo "press 272"; echo "release 272"; echo "wait 4000"
     echo "press 272"; echo "release 272"; echo "wait 4000"; all_trackers; echo "wait 4000"; echo "close"
 } > "$work/trackers.script"
-{ echo "wait 16000"; echo "close"; } > "$work/followed.script"
+{ echo "wait 16000"; all_trackers; echo "wait 4000"; echo "close"; } > "$work/followed.script"
+{
+    echo "wait 6000"
+    for y in 250 520 850; do echo "pointer 800 $y"; echo "wait 300"; echo "press 274"; echo "release 274"; echo "wait 2000"; done
+    echo "close"
+} > "$work/links.script"
 other=http://localhost:${host##*:}
 start trackers "$other/trackers-other.html"
 start followed "$other/trackers-other.html" "block-trackers = off"
+start links "links.html?gclid=3"
 start site "page.html?site"
 start all "page.html?all"
 start off "page.html?off" "block-ads = off"$'\n'"block-trackers = off"
@@ -243,8 +267,8 @@ echo "ok   the shield leaves one site alone, Ctrl+Shift+A all"
 log=$work/off.log
 [[ "$(titles off | tail -1)" == "$whole"* ]] || fail "block-ads = off blocks"
 ! grep -q "^voyager: list " "$log" || fail "block-ads = off fetches a list"
-[[ "$(grep -c '^/list.txt' "$work/server.log")" == 5 ]] || fail "the list was asked for $(grep -c '^/list.txt' "$work/server.log") times by five windows"
-[[ "$(grep -c '^/trackers.txt' "$work/server.log")" == 4 ]] || fail "the trackers' list was asked for $(grep -c '^/trackers.txt' "$work/server.log") times by four windows"
+[[ "$(grep -c '^/list.txt' "$work/server.log")" == 6 ]] || fail "the list was asked for $(grep -c '^/list.txt' "$work/server.log") times by six windows"
+[[ "$(grep -c '^/trackers.txt' "$work/server.log")" == 6 ]] || fail "the trackers' list was asked for $(grep -c '^/trackers.txt' "$work/server.log") times by six windows"
 echo "ok   both off: nothing blocked, no list asked for"
 # 5
 log=$work/youtube.log
@@ -281,4 +305,11 @@ said=$(sed -n 's/^voyager: title trackers: *//p' "$log")
 [[ "$(line 2)" == "back own1 lax1 strict0 strictRead1 hidden1 here1" ]] || fail "block-trackers = off, the other site by itself: $(line 2)"
 grep -q '^/ping keep=1&back&fbclid' "$work/server.log" || fail "block-trackers = off sends no <a ping>"
 echo "ok   the eye leaves one site alone, Ctrl+Shift+P and block-trackers = off all"
+# 7
+grep -q "^voyager: list $host/trackers.txt kept" "$log" || fail "trackers blocked again with Ctrl+Shift+P: their list is not fetched"
+log=$work/links.log
+[[ "$(grep '^/links.html' "$work/server.log")" == "/links.html "$'\n'"/links.html utm_source=direct" ]] || fail "a typed address, and a page sent on to itself: $(grep '^/links.html' "$work/server.log")"
+said=$(grep '^said ' "$work/server.log" | sort)
+[[ "$said" == "said other None $host/"$'\n'"said own strict=1 $host/links.html?utm_source=direct"$'\n'"said silent strict=1 None" ]] || fail "links opened in tabs behind: $said"
+echo "ok   addresses are made plain between sites only, a tab behind is asked for as the link is"
 echo "all checks passed"

@@ -5,6 +5,8 @@
 #include "Document.h"
 #include "DocumentLoader.h"
 #include "FrameLoader.h"
+#include "HistoryController.h"
+#include "HistoryItem.h"
 #include "LocalFrame.h"
 #include "Page.h"
 #include "RegistrableDomain.h"
@@ -23,6 +25,41 @@ static Function<bool(const URL&)>& question()
 {
     static NeverDestroyed<Function<bool(const URL&)>> question;
     return question;
+}
+
+static Plain& plainer()
+{
+    static NeverDestroyed<Plain> plainer;
+    return plainer;
+}
+
+void setPlain(Plain&& plain) { plainer() = WTF::move(plain); }
+
+URL plain(LocalFrame& frame, const URL& url, const URL& from) { return url.protocolIsInHTTPFamily() && plainer() ? plainer()(frame, url, from) : url; }
+
+void willGo(LocalFrame& frame, ResourceRequest& request)
+{
+    URL url = request.url();
+    if (!url.protocolIsInHTTPFamily() || !plainer())
+        return;
+    // (Back to a page, or forward: it is the one that was there.)
+    if (RefPtr item = frame.loader().history().provisionalItem(); item && item->url() == url)
+        return;
+    URL from;
+    for (RefPtr<Frame> around = &frame; around && from.isNull(); around = around->tree().parent()) {
+        RefPtr local = dynamicDowncast<LocalFrame>(*around);
+        if (RefPtr document = local ? local->document() : nullptr; document && document->url().protocolIsInHTTPFamily())
+            from = document->url();
+    }
+    URL target = plain(frame, url, from);
+    if (target == url)
+        return;
+    // (WebCore asked whose request it is for the address as it was.)
+    if (!areRegistrableDomainsEqual(url, target))
+        request.setIsSameSite(false);
+    if (request.isTopSite())
+        request.setFirstPartyForCookies(target);
+    request.setURL(WTF::move(target), true);
 }
 
 void set(Function<bool(const URL&)>&& asked) { question() = WTF::move(asked); }
@@ -64,7 +101,7 @@ String referrerFor(const URL& top, const URL& url, const String& referrer)
     return SecurityPolicy::referrerToOriginString(from);
 }
 
-void willSend(const LocalFrame* frame, ResourceRequest& request)
+void willSend(ResourceRequest& request)
 {
     // (A page that is gone to is told of the one it was linked from, which
     // is the protected one.)
@@ -75,15 +112,6 @@ void willSend(const LocalFrame* frame, ResourceRequest& request)
         if (told != referrer)
             request.setHTTPReferrer(told);
     }
-    // A link made plain may lead to another site than WebCore asked about
-    // (FrameLoader: the address is changed after): it is no site's own
-    // request then.
-    RefPtr loader = frame && isPage ? frame->loader().provisionalDocumentLoader() : nullptr;
-    if (!loader || loader->isRequestFromClientOrUserInput())
-        return;
-    auto& requester = loader->triggeringAction().requester();
-    if (requester && !RegistrableDomain { requester->topOrigin->data() }.matches(request.url()))
-        request.setIsSameSite(false);
 }
 
 } // namespace MlxPrivacy
