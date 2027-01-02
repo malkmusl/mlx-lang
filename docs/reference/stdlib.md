@@ -3751,7 +3751,7 @@ over it.
 writes and matches one. A `Cookie` has a name, value, domain and path
 (the last two may be absent), an expiry in seconds since the Unix epoch
 (none for a session cookie), Secure, HttpOnly and `SameSite` (none, lax,
-strict); it owns its texts (one block of an allocator, `cookieFree`) or
+strict, or unset when the cookie does not say); it owns its texts (one block of an allocator, `cookieFree`) or
 borrows them (`view`). `parseSetCookie(allocator, text, hasOrigin, host,
 path, now, &out)` reads a Set-Cookie value with libsoup's rules: Max-Age
 and Expires in order, the last one winning; a domain needing a dot past
@@ -3775,7 +3775,8 @@ and `__Host-` prefixes, no control characters, 4096 bytes), replacing
 one of the same name and path or dropping an expired one; `cookiesFor(&jar,
 &request, now, &found)` gives those that go with a `Request` (host,
 normalized path, https, for HTTP or a script, a safe method, a top-level
-navigation, the top-level site and the site for cookies for SameSite),
+navigation, the top-level site and the site for cookies for SameSite, which
+compares registrable domains),
 longest paths first then the oldest, as `writeCookieHeader` lists them;
 `deleteCookie`, `next` with an `Iterator`, `count`; `onChanged(&jar,
 callback, context)` is told of each change with the cookie before and

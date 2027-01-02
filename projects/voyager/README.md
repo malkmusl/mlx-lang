@@ -292,28 +292,70 @@ a load is sent on to), a frame or a picture that was not loaded leaves no
 hole, a window for an ad is not opened, and what a list says is an ad in the
 page itself is not shown.
 
-The shield at the toolbar's right end says how many loads of the page were
-blocked. A click leaves this site alone (the shield is then an outline) and
-loads the page again, another blocks there again; Ctrl+Shift+A does so for
-all sites. A site that asks for its ads (bild.de goes to a page of its own
-that says so) is for that click. Both are kept in
-`~/.config/mlx/voyager.conf`, as for the dark pages above:
+The two are blocked apart. At the toolbar's right end the shield says how
+many ads of the page were blocked, the crossed out eye how many trackers. A
+click on one leaves this site alone in that (the button is then an outline)
+and loads the page again, another blocks there again; Ctrl+Shift+A does so
+for the ads of all sites, Ctrl+Shift+P for their trackers. A site that asks
+for its ads (bild.de goes to a page of its own that says so) is for the
+shield's click, one whose sign-in by way of another site fails for the
+eye's. All of it is kept in `~/.config/mlx/voyager.conf`, as for the dark
+pages above:
 
 ```
 block-ads = on
+block-trackers = on
 block-lists = https://easylist.to/easylist/easylist.txt https://example.org/mine.txt
+tracker-lists = https://easylist.to/easylist/easyprivacy.txt
 
 [block-ads]
 example.org = off
+
+[block-trackers]
+example.net = off
 ```
 
-The lists are in Adblock Plus' format. Without `block-lists` they are
-EasyList, EasyPrivacy and EasyList Germany (https://easylist.to, some
-120,000 rules for loads and 28,000 for what is shown). They are not part of
-Voyager: it fetches them at its first start and every four days, and keeps
-them in its profile (`~/.local/share/voyager/filters`). Until they are
-there, 45 well-known ad servers are blocked. `own.txt` in that directory is
-for rules of your own.
+The lists are in Adblock Plus' format. Without `block-lists` those of the ads
+are EasyList and EasyList Germany, without `tracker-lists` those of the
+trackers EasyPrivacy (all three https://easylist.to) and AdGuard's list of
+the names by which links say who followed them; together some 120,000 rules
+for loads and 28,000 for what is shown. They are not part of Voyager: it
+fetches them at its first start and every four days, without cookies, and
+keeps them in its profile (`~/.local/share/voyager/filters`). Until they are
+there, 48 well-known servers of both kinds are blocked. `own.txt` in that
+directory is for rules of your own.
+
+What no list can name is taken from trackers too, on every site whose
+trackers are blocked:
+
+- **Another site embedded in a page does not know you from elsewhere.** What
+  it keeps (cookies, `localStorage`) it has for that page's site alone: the
+  same button of a network on two newspapers sees two strangers. Gone to by
+  itself, it has all its own.
+- **It hears the page's site, not its address** (`Referer`,
+  `document.referrer`), and that you do not want to be followed
+  (`Sec-GPC: 1`, `navigator.globalPrivacyControl`). An `<a ping>` is not
+  sent.
+- **Links to another site are made plain**: names like `fbclid`, `gclid` and
+  `utm_source` are taken out, and the stops that only note who went where
+  (google.com/url, facebook.com/l.php, youtube.com/redirect and others:
+  `links.mlx`) are left out, in an address you type or paste too. A link
+  within one site is left as it is.
+- **The machine is harder to tell from others**: the screen is as large as
+  the page, and a canvas that is read back has a little noise, the same on
+  one site until Voyager ends. Not on Google's pages, whose sign-in and
+  documents it disturbs.
+
+On every site, whether its trackers are blocked or not: connections, both
+caches, `sessionStorage` and databases are apart for each site, `SameSite`
+cookies go only where they belong, and a page's script does not see or write
+over an `HttpOnly` cookie.
+
+Not covered: a tracker behind a name of the site's own that no list has (its
+CNAME is not followed; EasyPrivacy names many), sites that send you through
+their own address and keep a cookie there, fonts and WebGL as marks of the
+machine, and your IP address. Other open tabs of a site are as they were
+until they are loaded again.
 
 Left out of a list (586 of the three lists' rules): those that are regular
 expressions, those that need a script, a style of their own or a selector no
@@ -326,8 +368,9 @@ script reads it (`blocklists.mlx`). That is made for YouTube's pages as they
 are now, and ends when they say it otherwise.
 
 Reading the lists takes some 40 ms on a thread of its own at the start, a
-question 5 µs, the style sheet for all pages 10 ms once. `filters.mlx` reads
-the rules and answers, `filter.h` is the engine's half
+question 5 to 10 µs, the style sheet for all pages 10 ms once. `filters.mlx`
+reads the rules and answers, `filter.h` is the engine's half, the port's
+`MlxPrivacy.h` what a protected page gets
 (`tools/check_voyager_filters.sh`). WebKit's own extensions are no part of
 this engine: they live in the process around it that Voyager does without.
 
@@ -429,7 +472,8 @@ naming the engine and the window system (PORT.md, "The user agent").
 | Enter, Escape (in the field) | load the address; give the keys back to the page |
 | Ctrl+Shift+B | fold or open the sidebar |
 | Ctrl+Shift+D | on a dark desktop: darken light pages, or show all as they are |
-| Ctrl+Shift+A | block ads and trackers, or nothing on any site |
+| Ctrl+Shift+A | block ads, or none on any site |
+| Ctrl+Shift+P | block trackers, or none on any site |
 | Alt+Left, Alt+Right | back, forward |
 | Ctrl+C, Ctrl+V | copy, paste (the compositor's clipboard; Ctrl+X too in the address field) |
 | Middle click, Ctrl+click on a link | open it in a tab behind |
@@ -501,8 +545,9 @@ The page also shows `ANGLE_FEATURE_OVERRIDES_*`,
 `MLX_PAINTING=gpu` is a trial: the tiles painted by the card too on our
 own driver, which is not the default there (projects/webkit/PORT.md); the
 line and the page then say "tiles painted by the graphics card".
-`VOYAGER_BLOCK_ADS=0` switches the ad blocker off for a run, whatever
-`voyager.conf` says, and asks no list's server.
+`VOYAGER_BLOCK_ADS=0` switches the blocker of ads off for a run,
+`VOYAGER_BLOCK_TRACKERS=0` that of trackers, whatever `voyager.conf` says;
+what is off asks no list's server.
 
 `VOYAGER_TRACE=1` says on standard error what Voyager does, among it
 each page's end: `voyager: tab N loaded: URL TITLE`, or `voyager: tab N

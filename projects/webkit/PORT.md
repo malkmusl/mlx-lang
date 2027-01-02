@@ -802,7 +802,22 @@ preconnections), MlxNetwork for each address a load is sent on to, the
 WebSocket channel before it connects. Such a load fails as one blocked by a
 content blocker; the `<iframe>` or `<img>` it was for gets `display: none`,
 also where the preload scanner asked before the element was there. Voyager's
-ad blocker (projects/voyager/README.md) is the one that answers.
+blocker of ads and trackers (projects/voyager/README.md) is the one that
+answers.
+
+*A page that is protected from being followed* (`port/embed/MlxPrivacy.h`;
+the embedder says which ones are, without its word none is): other sites in
+it have a cookie jar and local storage of the page's site ("Storage"), the
+Referer says the page's site only and `Sec-GPC: 1` goes with it
+(MlxNetwork), `setGlobalPrivacyControlEnabled` and WebCore's
+`FingerprintingProtections` are set when the main frame commits (the screen's
+size, noise in a canvas that is read back), an `<a ping>` is not sent. ITP's
+own bookkeeping is the network process's and not in the port; nothing here
+learns from what the user visits. ENABLE_CACHE_PARTITIONING is on in one
+file, `platform/network/mlx/ResourceRequestBaseMlx.cpp` in the place of
+ResourceRequestBase.cpp: the memory cache's key has the page's site, which
+all pages get; `setStorageBlockingPolicy(BlockThirdParty)` does the same for
+`sessionStorage` and databases.
 
 What lazy loading costs here: pictures arrive while the page is
 scrolled, not before, and the one observer of all waiting pictures (258
@@ -2543,7 +2558,9 @@ neither, PlatformMlx defines the platform half itself:
   credentials only when its Cache-Control allows a shared one; an entry
   is the head, the body and the request's and response's times, under a
   key of the method, the URL and the request's values of the headers the
-  response's Vary names (each URL's Vary in a file beside its entries).
+  response's Vary names (each URL's Vary in a file beside its entries) and
+  first the site of the page it is for, so that no site can tell from an
+  answer's time what another one loaded.
   A request (its cache mode from WebCore's ResourceRequestCachePolicy:
   MlxNetwork's `cacheModeFor`) is answered from a fresh entry with no
   request sent (RFC 9111's age against the lifetime: max-age, else
@@ -2759,6 +2776,8 @@ two directories.
   namespace a page (a tab) and top-level origin, in memory, copied into a
   page window.open makes. Quotas are WebKit's: 5 MB an origin (WebCore's
   localStorageDatabaseQuotaInBytes) and the page's SessionStorageQuota.
+  Another site's frame in a protected page (MlxPrivacy.h) has an area of
+  its own for the page's site, in LocalStorage/<that site>/.
   Each change fires `storage` at the origin's other windows
   (StorageEventDispatcher): every page's for local storage (other tabs),
   the same page's for session storage. WebCore's settings have both off
@@ -2782,7 +2801,12 @@ two directories.
   start (the expired rows dropped), the jar's changes noted as they
   happen (its change callback) and written soon after by one of the
   network's workers, all there are in one transaction; session cookies
-  are not kept.
+  are not kept. What another site sets in a protected page (MlxPrivacy.h)
+  goes into a jar of the page's site, kept in a table of its own with that
+  site (`moz_partitioned`, CHIPS' partitioned cookies for all of them).
+  SameSite follows RFC 6265bis by what WebCore says of the request
+  (`isSameSite`, `isTopSite`), across redirects too; a cookie without the
+  attribute is kept as such and not taken to be Lax, as WebKit has it.
 - **The HTTP cache** is in "Network".
 
 Checks: tools/check_webkit_mlx_storage.sh runs WebKit's layout tests of
