@@ -61,7 +61,7 @@ modified: port changes belong in our own files (see projects/webkit/PORT.md).
 brixOS is its own system, not a Linux clone. The native interface
 (spec/04-stdlib/os/brix.xml, std.os.brix: handles, channels, events and
 upcalls, process_spawn with roles, identity_set, node_own, channel_peer)
-is the substrate. The Linux syscall layer (kernel/linux), POSIX and the
+is the substrate. The Linux syscall layer (projects/brix/kernel/linux), POSIX and the
 D-Bus wire are a *compatibility surface for foreign software*, never the
 default for our own.
 
