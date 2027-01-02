@@ -34,6 +34,7 @@
 #include "UserAgentMlx.h"
 #include "port/embed/MlxDownloads.h"
 #include "port/embed/MlxMemory.h"
+#include "port/embed/MlxPrivacy.h"
 #include <wtf/NeverDestroyed.h>
 #include "Widget.h"
 #include <stdio.h>
@@ -111,7 +112,11 @@ void MlxFrameLoaderClient::convertMainResourceLoadToDownload(DocumentLoader* doc
 
 void MlxFrameLoaderClient::assignIdentifierToInitialRequest(ResourceLoaderIdentifier, DocumentLoader*, const ResourceRequest&) { MLX_TRACE("assignIdentifierToInitialRequest"); }
 bool MlxFrameLoaderClient::shouldUseCredentialStorage(DocumentLoader*, ResourceLoaderIdentifier) { return false; }
-void MlxFrameLoaderClient::dispatchWillSendRequest(DocumentLoader*, ResourceLoaderIdentifier, ResourceRequest&, const ResourceResponse&) { MLX_TRACE("dispatchWillSendRequest"); }
+void MlxFrameLoaderClient::dispatchWillSendRequest(DocumentLoader*, ResourceLoaderIdentifier, ResourceRequest& request, const ResourceResponse&)
+{
+    MLX_TRACE("dispatchWillSendRequest");
+    MlxPrivacy::willSend(protect(m_loader->frame()).ptr(), request);
+}
 void MlxFrameLoaderClient::dispatchDidReceiveAuthenticationChallenge(DocumentLoader*, ResourceLoaderIdentifier, const AuthenticationChallenge&) { }
 #if USE(PROTECTION_SPACE_AUTH_CALLBACK)
 bool MlxFrameLoaderClient::canAuthenticateAgainstProtectionSpace(DocumentLoader*, ResourceLoaderIdentifier, const ProtectionSpace&) { return false; }
@@ -142,6 +147,7 @@ void MlxFrameLoaderClient::dispatchDidCommitLoad(std::optional<HasInsecureConten
     MLX_TRACE("committed %s", m_loader->frame().document() ? m_loader->frame().document()->url().string().utf8().data() : "(no document)");
     if (m_loader->frame().isMainFrame())
         MlxMemory::pageGone();
+    MlxPrivacy::committed(m_loader->frame());
     MlxContentFilter::committed(m_loader->frame());
 }
 

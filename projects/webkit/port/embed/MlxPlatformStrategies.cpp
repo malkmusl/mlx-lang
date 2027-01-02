@@ -26,6 +26,7 @@
 #include "SubresourceLoader.h"
 #include "port/embed/MlxContentFilter.h"
 #include "port/embed/MlxNetwork.h"
+#include "port/embed/MlxPrivacy.h"
 #include "port/embed/MlxSchemeHandler.h"
 #include "CSSPropertyNames.h"
 #include "CSSValueKeywords.h"
@@ -315,7 +316,7 @@ public:
             completionHandler(errorFor(request.url(), cancelledCode, "The page is gone"_s, ResourceError::Type::Cancellation), { });
             return;
         }
-        Ref ping = adoptRef(*new Ping(request, options, WTF::move(completionHandler)));
+        Ref ping = adoptRef(*new Ping(*document, request, options, WTF::move(completionHandler)));
         Ref origin = document->securityOrigin();
         ping->m_staysInOrigin = options.mode == FetchOptions::Mode::Cors && !isSimpleCrossOriginAccessRequest(request.httpMethod(), originalHeaders);
         if (ping->m_staysInOrigin && !origin->canRequest(request.url(), OriginAccessPatternsForWebProcess::singleton()))
@@ -325,8 +326,9 @@ public:
     }
 
 private:
-    Ping(const ResourceRequest& request, const FetchOptions& options, LoaderStrategy::PingLoadCompletionHandler&& completionHandler)
-        : m_request(request)
+    Ping(Document& document, const ResourceRequest& request, const FetchOptions& options, LoaderStrategy::PingLoadCompletionHandler&& completionHandler)
+        : m_document(document)
+        , m_request(request)
         , m_redirect(options.redirect)
         , m_completionHandler(WTF::move(completionHandler))
     {
@@ -373,11 +375,15 @@ private:
     {
         if (m_redirect != FetchOptions::Redirect::Follow || !MlxNetwork::handles(next))
             return false;
+        // (A page that is gone is asked nothing any more.)
+        if (MlxContentFilter::blocks(protect(m_document.get()).get(), next, MlxContentFilter::Ping))
+            return false;
         if (m_staysInOrigin)
             return protocolHostAndPortAreEqual(m_request.url(), next);
         return next.protocolIs("https"_s) || !m_request.url().protocolIs("https"_s);
     }
 
+    WeakPtr<Document, WeakPtrImplWithEventTargetData> m_document;
     ResourceRequest m_request;
     const FetchOptions::Redirect m_redirect;
     bool m_staysInOrigin { false };
@@ -445,11 +451,13 @@ public:
     void loadResourceSynchronously(FrameLoader& frameLoader, ResourceLoaderIdentifier, const ResourceRequest& request, ClientCredentialPolicy, const FetchOptions&, const HTTPHeaderMap&, ResourceError& error, ResourceResponse& response, Vector<uint8_t>& data) override
     {
         if (MlxNetwork::handles(request.url())) {
-            if (MlxContentFilter::blocks(protect(frameLoader.frame().document()).get(), request.url(), MlxContentFilter::Request)) {
+            RefPtr document = frameLoader.frame().document();
+            Function<bool(const URL&)> blocks = [&](const URL& url) { return MlxContentFilter::blocks(document.get(), url, MlxContentFilter::Request); };
+            if (blocks(request.url())) {
                 error = MlxContentFilter::blockedError(request.url());
                 return;
             }
-            MlxNetwork::loadSynchronously(request, error, response, data);
+            MlxNetwork::loadSynchronously(request, error, response, data, blocks);
             return;
         }
         if (request.url().protocolIsBlob()) {
@@ -497,7 +505,9 @@ public:
             completionHandler(errorFor(request.url(), cannotShowURLCode, "Only http: and https: URLs are pinged"_s), { });
             return;
         }
-        if (MlxContentFilter::blocks(protect(frame.document()).get(), request.url(), MlxContentFilter::Ping)) {
+        // (An <a ping> has no other use than to tell who followed a link.)
+        bool isLinks = request.requester() == ResourceRequestRequester::Ping && MlxPrivacy::isProtected(request.firstPartyForCookies());
+        if (isLinks || MlxContentFilter::blocks(protect(frame.document()).get(), request.url(), MlxContentFilter::Ping)) {
             completionHandler(MlxContentFilter::blockedError(request.url()), { });
             return;
         }

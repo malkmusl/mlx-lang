@@ -35,7 +35,28 @@
 #include <wtf/WorkQueue.h>
 #include <wtf/text/CString.h>
 
+// (WebCore's class lets this name at its members: WebKit's coders, which
+// this port has no use for.)
+namespace IPC {
+
+template<> struct ArgumentCoder<WebCore::IDBOpenRequestData> {
+    static WebCore::IDBOpenRequestData lasting(const WebCore::IDBOpenRequestData& data)
+    {
+        auto lasting = data;
+        auto& identifier = data.m_databaseIdentifier;
+        lasting.m_databaseIdentifier = { identifier.databaseName(), WebCore::SecurityOriginData { identifier.origin().clientOrigin }, WebCore::SecurityOriginData { identifier.origin().topOrigin } };
+        return lasting;
+    }
+};
+
+}
+
 namespace WebCore {
+
+// A database of a site embedded in a page that keeps it apart (MlxPrivacy.h)
+// is of that page's site alone, as every one is here; WebCore would have it
+// in memory only, gone with the process.
+static IDBOpenRequestData lasting(const IDBOpenRequestData& data) { return IPC::ArgumentCoder<IDBOpenRequestData>::lasting(data); }
 
 // MLX_IDB_TRACE in the environment: the server's start, on standard error.
 static bool idbTracing()
@@ -90,11 +111,11 @@ private:
 
     void deleteDatabase(const IDBOpenRequestData& data) final
     {
-        dispatchTask([data = crossThreadCopy(data)](auto& server) { server.deleteDatabase(data); });
+        dispatchTask([data = crossThreadCopy(lasting(data))](auto& server) { server.deleteDatabase(data); });
     }
     void openDatabase(const IDBOpenRequestData& data) final
     {
-        dispatchTask([data = crossThreadCopy(data)](auto& server) { server.openDatabase(data); });
+        dispatchTask([data = crossThreadCopy(lasting(data))](auto& server) { server.openDatabase(data); });
     }
     void abortTransaction(const IDBResourceIdentifier& identifier) final
     {
@@ -190,7 +211,7 @@ private:
     }
     void openDBRequestCancelled(const IDBOpenRequestData& data) final
     {
-        dispatchTask([data = crossThreadCopy(data)](auto& server) { server.openDBRequestCancelled(data); });
+        dispatchTask([data = crossThreadCopy(lasting(data))](auto& server) { server.openDBRequestCancelled(data); });
     }
     void getAllDatabaseNamesAndVersions(const IDBResourceIdentifier& request, const ClientOrigin& origin) final
     {

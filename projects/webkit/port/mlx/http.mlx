@@ -33,6 +33,7 @@ const engine = @import("std.http.engine")
 const secure = @import("std.http.secure")
 const coding = @import("std.http.coding")
 const buffer = @import("std.http.buffer")
+const cookie = @import("std.http.cookie")
 const cookiejar = @import("std.http.cookiejar")
 const headers = @import("std.http.headers")
 const uri = @import("std.uri")
@@ -93,7 +94,11 @@ pub const Request = struct {
     withCookies: u32
     urgency: u32
     incremental: u32
-    reserved: u32
+    // CROSS_SITE and NAVIGATION, what SameSite cookies ask.
+    standing: u32
+    // Whose jar: "" the ordinary one, else the site's whose page asks another
+    // site (cookies.mlx).
+    jar: usize
     context: usize
     onHead: usize
     onData: usize
@@ -157,7 +162,6 @@ const Load = struct {
 var network: engine.Engine = undefined
 var isNetworkReady = false
 var threadMaker: usize = 0
-var jar: cookiejar.Jar = undefined
 var isJarReady = false
 // The loads whose ends were told and whose answers are not in the cache's
 // files yet, and the requests for the same URLs, which wait for them (with
@@ -219,7 +223,7 @@ pub fn runThread(kind: u32) -> void { if kind == 0 { engine.run(&network) } else
 
 fn prepareJar() -> void {
     sync.lockWord(&onceWord)
-    if !isJarReady { cookiejar.init(&jar, std.heap.allocator()) }
+    if !isJarReady { cookies.prepare() }
     isJarReady = true
     sync.unlockWord(&onceWord)
 }
@@ -248,6 +252,7 @@ fn methodOf(load: *Load) -> []const u8 { return load.*.text.bytes()[0..load.*.en
 fn urlOf(load: *Load) -> []const u8 { return load.*.text.bytes()[load.*.ends[0]..load.*.ends[1]] }
 fn linesOf(load: *Load) -> []const u8 { return load.*.text.bytes()[load.*.ends[1]..load.*.ends[2]] }
 fn partitionOf(load: *Load) -> []const u8 { return load.*.text.bytes()[load.*.ends[2]..load.*.ends[3]] }
+fn jarOf(load: *Load) -> []const u8 { return load.*.text.bytes()[load.*.ends[3]..] }
 
 fn isSafe(method: []const u8) -> bool {
     return std.text.same(method, "GET") || std.text.same(method, "HEAD") || std.text.same(method, "OPTIONS") || std.text.same(method, "TRACE")
@@ -275,6 +280,7 @@ pub fn start(request: *const Request) -> usize {
     load.*.ends[2] = load.*.text.length()
     load.*.text.put(cText(request.*.partition))
     load.*.ends[3] = load.*.text.length()
+    load.*.text.put(cText(request.*.jar))
     load.*.cached = false
     load.*.validating = false
     load.*.requestTime = 0
@@ -420,7 +426,7 @@ fn begin(address: usize) -> void {
     if load.*.cached && !httpcache.isConditional(lines) {
         var stored = httpcache.Stored.init()
         sync.lockWord(&cacheWord)
-        const found = mode != CACHE_RELOAD && httpcache.find(method, urlOf(load), lines, &stored)
+        const found = mode != CACHE_RELOAD && httpcache.find(partitionOf(load), method, urlOf(load), lines, &stored)
         if found && (mode == CACHE_PREFER || mode == CACHE_ONLY || (mode != CACHE_REVALIDATE && httpcache.isFresh(&stored, lines, load.*.requestTime))) {
             httpcache.touch(&stored)
             sync.unlockWord(&cacheWord)
@@ -461,7 +467,7 @@ fn send(load: *Load, more: []const u8) -> void {
     // (A range of a coded answer is none of what the one who asks counts
     // its bytes in.)
     lines.put(if httpcache.headerValue(linesOf(load), "Range", &value) { "Accept-Encoding: identity\r\n" } else { "Accept-Encoding: gzip, deflate\r\n" })
-    if load.*.request.withCookies != 0 { putCookies(urlOf(load), true, isSafe(method), "Cookie: ", "\r\n", lines.sink()) }
+    if load.*.request.withCookies != 0 { putCookies(urlOf(load), contextOf(load), true, isSafe(method), "Cookie: ", "\r\n", lines.sink()) }
     const request = engine.Request.{ .method = method, .url = urlOf(load), .lines = lines.bytes(), .body = bytesAt(load.*.request.body, load.*.request.bodyLength), .hasBody = load.*.request.hasBody != 0, .partition = partitionOf(load), .proxy = proxy_settings.get(), .urgency = @intCast(u8, load.*.request.urgency & 7), .incremental = load.*.request.incremental != 0, .handler = engine.Handler.{ .context = @intFromPtr(load), .head = onHead, .data = onData, .done = onDone } }
     var why = engine.Error.noMemory
     // (A reference for the lock: once the exchange is started, an answer
@@ -629,11 +635,11 @@ fn noteStored(load: *Load) -> void {
     // Those that waited for its URL, unless another answer for it is on its
     // way there: they begin again.
     var ready: ?*Load = null
-    if !isStoringNow(urlOf(load)) {
+    if !isStoringNow(load) {
         at = &firstWaiting
         while at.* != null {
             const one = at.*.?
-            if std.text.same(urlOf(one), urlOf(load)) {
+            if isOneFile(one, load) {
                 at.* = one.*.nextStoring
                 one.*.nextStoring = ready
                 ready = one
@@ -651,11 +657,14 @@ fn noteStored(load: *Load) -> void {
     }
 }
 
-// With storingWord held: whether an answer for URL is on its way to the
-// files.
-fn isStoringNow(url: []const u8) -> bool {
+// Whether the loads' answers are one file's: the same URL's, for one site.
+fn isOneFile(a: *Load, b: *Load) -> bool { return std.text.same(urlOf(a), urlOf(b)) && std.text.same(partitionOf(a), partitionOf(b)) }
+
+// With storingWord held: whether an answer for LOAD's URL is on its way to
+// the files.
+fn isStoringNow(load: *Load) -> bool {
     var at = firstStoring
-    while at != null && !std.text.same(urlOf(at.?), url) { at = at.?.*.nextStoring }
+    while at != null && !isOneFile(at.?, load) { at = at.?.*.nextStoring }
     return at != null
 }
 
@@ -663,7 +672,7 @@ fn isStoringNow(url: []const u8) -> bool {
 // again once it is there.
 fn waitsForStoring(load: *Load) -> bool {
     sync.lockWord(&storingWord)
-    const waits = isStoringNow(urlOf(load))
+    const waits = isStoringNow(load)
     if waits {
         load.*.nextStoring = firstWaiting
         firstWaiting = load
@@ -687,11 +696,11 @@ fn toFiles(address: usize) -> void {
     const load = loadAt(address)
     sync.lockWord(&cacheWord)
     if !load.*.cached {
-        httpcache.invalidate(urlOf(load), linesOf(load))
+        httpcache.invalidate(partitionOf(load), urlOf(load), linesOf(load))
     } else if load.*.keeps && !load.*.kept.failed {
-        httpcache.store(methodOf(load), urlOf(load), linesOf(load), load.*.status, load.*.head.bytes(), load.*.kept.bytes(), load.*.requestTime, httpcache.now())
+        httpcache.store(partitionOf(load), methodOf(load), urlOf(load), linesOf(load), load.*.status, load.*.head.bytes(), load.*.kept.bytes(), load.*.requestTime, httpcache.now())
     } else {
-        httpcache.drop(methodOf(load), urlOf(load), linesOf(load), load.*.head.bytes())
+        httpcache.drop(partitionOf(load), methodOf(load), urlOf(load), linesOf(load), load.*.head.bytes())
     }
     sync.unlockWord(&cacheWord)
     noteStored(load)
@@ -704,7 +713,7 @@ fn giveValidated(address: usize) -> void {
     var stored = httpcache.Stored.init()
     var merged = std.ArrayList(u8).init(std.heap.allocator())
     sync.lockWord(&cacheWord)
-    const found = httpcache.find(methodOf(load), urlOf(load), linesOf(load), &stored)
+    const found = httpcache.find(partitionOf(load), methodOf(load), urlOf(load), linesOf(load), &stored)
     if found {
         httpcache.merge(&stored, load.*.head.bytes(), &merged)
         httpcache.refresh(&stored, merged.items(), load.*.requestTime, httpcache.now())
@@ -734,7 +743,7 @@ pub fn openProfile(cookiePath: usize, cacheDirectory: usize) -> void {
     prepareJar()
     sync.lockWord(&fileWord)
     sync.lockWord(&jarWord)
-    cookies.open(cText(cookiePath), &jar, x509.now())
+    cookies.open(cText(cookiePath), x509.now())
     sync.unlockWord(&jarWord)
     sync.unlockWord(&fileWord)
     sync.lockWord(&cacheWord)
@@ -764,37 +773,78 @@ pub fn closeProfile() -> void {
 // ---------------------------------------------------------------------------
 // Cookies
 
-fn requestFor(u: *const uri.Uri, forHttp: bool, safeMethod: bool) -> cookiejar.Request {
-    const path = if u.*.path.length == 0 { "/" } else { u.*.path }
-    return cookiejar.Request.{ .host = uri.hostName(u), .path = path, .https = uri.isHttps(u), .forHttp = forHttp, .safeMethod = safeMethod, .topLevelNavigation = false, .hasTopLevel = false, .topLevelHost = "", .hasSiteForCookies = false, .siteForCookiesHost = "" }
+// Who asks for an address, for its cookies: the jar they are in (its
+// partition), and the STANDING of the one who asks.
+const Context = struct {
+    partition: []const u8
+    standing: u32
 }
 
-// The cookies of the jar that go with URL, as a Cookie header lists them,
-// BEFORE and AFTER around them, into SINK; nothing when there are none.
-fn putCookies(url: []const u8, forHttp: bool, safeMethod: bool, before: []const u8, after: []const u8, sink: headers.Sink) -> void {
+// Bits of a request's standing: another site's page asks (or the redirects
+// that led here went through another's); a page that is gone to, which has
+// cookies that are Lax all the same.
+pub const CROSS_SITE: u32 = 1
+pub const NAVIGATION: u32 = 2
+
+fn contextOf(load: *Load) -> Context { return Context.{ .partition = jarOf(load), .standing = load.*.request.standing } }
+
+fn requestFor(u: *const uri.Uri, who: Context, forHttp: bool, safeMethod: bool) -> cookiejar.Request {
+    const path = if u.*.path.length == 0 { "/" } else { u.*.path }
+    const navigation = (who.standing & NAVIGATION) != 0
+    // (A top level without a host: no cookie's site.)
+    return cookiejar.Request.{ .host = uri.hostName(u), .path = path, .https = uri.isHttps(u), .forHttp = forHttp, .safeMethod = safeMethod, .topLevelNavigation = navigation, .hasTopLevel = (who.standing & CROSS_SITE) != 0, .topLevelHost = "", .hasSiteForCookies = false, .siteForCookiesHost = "" }
+}
+
+// WHO's cookies that go with URL, as a Cookie header lists them, BEFORE and
+// AFTER around them, into SINK; nothing when there are none.
+fn putCookies(url: []const u8, who: Context, forHttp: bool, safeMethod: bool, before: []const u8, after: []const u8, sink: headers.Sink) -> void {
     var u: uri.Uri = undefined
     if !uri.parse(url, &u) || !u.hasAuthority { return }
-    const request = requestFor(&u, forHttp, safeMethod)
+    const request = requestFor(&u, who, forHttp, safeMethod)
     var found: cookiejar.Found = undefined
     sync.lockWord(&jarWord)
-    cookiejar.cookiesFor(&jar, &request, x509.now(), &found)
-    if found.count > 0 {
-        headers.put(sink, before)
-        cookiejar.writeCookieHeader(sink, &found)
-        headers.put(sink, after)
+    const jar = cookies.jarOf(who.partition, false)
+    if jar != null {
+        cookiejar.cookiesFor(jar.?, &request, x509.now(), &found)
+        if found.count > 0 {
+            headers.put(sink, before)
+            cookiejar.writeCookieHeader(sink, &found)
+            headers.put(sink, after)
+        }
+        cookiejar.freeFound(jar.?, &found)
     }
-    cookiejar.freeFound(&jar, &found)
     sync.unlockWord(&jarWord)
     saveSoon()
 }
 
-// A cookie of URL's, LINE as a Set-Cookie header's value.
-fn putCookie(u: *const uri.Uri, line: []const u8) -> void {
-    const path = if u.*.path.length == 0 { "/" } else { u.*.path }
-    const origin = cookiejar.Origin.{ .host = uri.hostName(u), .path = path, .https = uri.isHttps(u) }
+// A cookie of URL's, LINE as a Set-Cookie header's value, into WHO's jar. One
+// that is for its own site only is not taken where another's page asks; a
+// script (FROMSCRIPT) neither makes one that scripts do not see nor writes
+// over one.
+fn putCookie(u: *const uri.Uri, who: Context, line: []const u8, fromScript: bool) -> void {
+    const host = uri.hostName(u)
+    if host.length == 0 { return }
+    const now = x509.now()
+    var ck: cookiejar.Cookie = undefined
+    if !cookie.parseSetCookie(std.heap.allocator(), line, true, host, if u.*.path.length == 0 { "/" } else { u.*.path }, now, &ck) { return }
+    const own = ck.sameSite == cookie.SameSite.lax || ck.sameSite == cookie.SameSite.strict
+    var takes = !(own && (who.standing & CROSS_SITE) != 0 && (who.standing & NAVIGATION) == 0) && !(fromScript && ck.httpOnly)
     sync.lockWord(&jarWord)
-    cookiejar.setCookie(&jar, line, &origin, false, "", x509.now())
+    const jar = if takes { cookies.jarOf(who.partition, true) } else { null }
+    takes = jar != null && !(fromScript && hidesOne(jar.?, &ck))
+    if takes { cookiejar.addCookie(jar.?, &ck, true, uri.isHttps(u), false, "", now) }
     sync.unlockWord(&jarWord)
+    if !takes { cookie.cookieFree(std.heap.allocator(), &ck) }
+}
+
+// Whether JAR has a cookie of CK's name and place that scripts do not see.
+fn hidesOne(jar: *cookiejar.Jar, ck: *const cookiejar.Cookie) -> bool {
+    var at = cookiejar.iterator()
+    var old: *cookiejar.Cookie = undefined
+    while cookiejar.next(jar, &at, &old) {
+        if old.*.httpOnly && std.text.same(old.*.name, ck.*.name) && std.text.same(old.*.domain, ck.*.domain) && std.text.same(old.*.path, ck.*.path) { return true }
+    }
+    return false
 }
 
 // The cookies among an answer's header lines into the jar.
@@ -812,7 +862,7 @@ fn takeCookies(load: *Load, lines: []const u8) -> void {
         parsed = true
         var from: usize = 11
         while from < line.length && (line[from] == 32 || line[from] == 9) { from += 1 }
-        putCookie(&u, line[from..line.length])
+        putCookie(&u, contextOf(load), line[from..line.length], false)
     }
     if parsed { saveSoon() }
 }
@@ -841,24 +891,26 @@ fn saveCookies() -> void {
     sync.unlockWord(&fileWord)
 }
 
-// The cookies of the jar that go with URL (a C string), as a Cookie header
-// lists them (FOR_HTTP false: those a script may see, no HttpOnly ones);
-// a C string on the C heap, or 0.
-pub fn cookiesFor(url: usize, forHttp: bool) -> usize {
+// The cookies that go with URL (a C string) in the jar of PARTITION (one,
+// too) for who stands so (CROSS_SITE), as a Cookie header lists them
+// (FOR_HTTP false: those a script may see, no HttpOnly ones); a C string on
+// the C heap, or 0.
+pub fn cookiesFor(url: usize, partition: usize, standing: u32, forHttp: bool) -> usize {
     prepareJar()
     var text = buffer.init(std.heap.allocator())
-    putCookies(cText(url), forHttp, true, "", "", text.sink())
+    putCookies(cText(url), Context.{ .partition = cText(partition), .standing = standing }, forHttp, true, "", "", text.sink())
     const all = copied(if text.length() == 0 { "" } else { text.bytes() })
     text.free()
     return all
 }
 
-// A cookie set by a script of URL: LINE as a Set-Cookie header's value.
-pub fn setCookie(url: usize, line: usize) -> void {
+// A cookie set by a script of URL, in the jar of PARTITION: LINE as a
+// Set-Cookie header's value.
+pub fn setCookie(url: usize, partition: usize, standing: u32, line: usize) -> void {
     prepareJar()
     var u: uri.Uri = undefined
     if !uri.parse(cText(url), &u) || !u.hasAuthority { return }
-    putCookie(&u, cText(line))
+    putCookie(&u, Context.{ .partition = cText(partition), .standing = standing }, cText(line), true)
     saveSoon()
 }
 

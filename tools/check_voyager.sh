@@ -190,7 +190,7 @@
 #     (--voyager: that program checked instead, not built)
 set -uo pipefail
 # (No ad lists fetched from their server: tools/check_voyager_filters.sh.)
-export VOYAGER_BLOCK_ADS=0
+export VOYAGER_BLOCK_ADS=0 VOYAGER_BLOCK_TRACKERS=0
 # to_end READER...: a pipe's reader that stops early (grep -q, head), and after
 # it the pipe read to its end: the writer is not killed by SIGPIPE, which
 # pipefail would take for the pipeline's failure (tools/check_script_pipes.sh).

@@ -81,6 +81,8 @@
 #include "ResourceRequest.h"
 #include "ScrollingCoordinator.h"
 #include "ScrollingCoordinatorTypes.h"
+#include "OriginAccessPatterns.h"
+#include "SecurityPolicy.h"
 #include "Settings.h"
 #include "UserGestureIndicator.h"
 #include "CommonAtomStrings.h"
@@ -253,13 +255,14 @@ struct VoyagerEngine {
     // again: what the page waits for. ON 0 while the page still is so: the
     // user left it (Escape, another tab).
     void (*setFullscreen)(Engine*, int tab, int on);
-    // voyager.conf's text came (voyager_site_dark and the ad blocker's
+    // voyager.conf's text came (voyager_site_dark and the blocker's
     // questions are answered from it).
     void (*settingsCame)(Engine*);
-    // What was blocked on the tab's page (filter.h): -1 where nothing ever
-    // is, else twice the number of its loads, one more when its site is not
-    // left alone.
+    // What was blocked on the tab's page, ads and trackers (filter.h): -1
+    // where nothing ever is, else twice the number of its loads, one more
+    // when its site is not left alone.
     int (*blocking)(Engine*, int tab);
+    int (*tracking)(Engine*, int tab);
 };
 
 // The messages of the window's thread as libvoyager.so's exports hand
@@ -355,6 +358,7 @@ private:
     // (--no-compositing: the view painted whole, again where it changed.)
     void invalidateContentsAndRootView(const IntRect&) final { m_dirty = true; }
     RefPtr<Page> createWindow(LocalFrame&, const String&, const WindowFeatures&, const NavigationAction&) final;
+    std::pair<URL, DidFilterLinkDecoration> applyLinkDecorationFilteringWithResult(const URL&, LinkDecorationFilteringTrigger) const final;
     void runOpenPanel(LocalFrame&, FileChooser&) final;
 
     GraphicsLayerFactory* graphicsLayerFactory() const final { return m_host ? m_host->graphicsLayerFactory() : nullptr; }
@@ -646,6 +650,9 @@ struct Tab {
     Vector<std::pair<String, int>> askedLoads;
     int landedLoad { 0 };
     String landedURL;
+    // The page whose link it was opened by (MlxFrameLoaderClient's new
+    // window, a middle click).
+    URL openedFrom;
     bool dirty { true };
     int clickCount { 0 };
     MonotonicTime lastPress;
@@ -979,11 +986,36 @@ RefPtr<Page> VoyagerChromeClient::createWindow(LocalFrame& opener, const String&
     if (RefPtr document = opener.document(); document && VoyagerFilter::singleton().blocks(*document, action.url(), MlxContentFilter::Popup))
         return nullptr;
     Tab* tab = openTab(m_engine, true, &opener);
-    if (RefPtr openerPage = opener.page(); tab && openerPage)
+    if (RefPtr openerPage = opener.page(); tab && openerPage) {
         MlxProfile::pageOpened(*openerPage, *tab->page);
+        tab->openedFrom = openerPage->mainFrameURL();
+    }
     if (m_engine.trace)
         fprintf(stderr, "voyager: new window for %s: tab %d\n", action.url().string().utf8().data(), tab ? tab->id : 0);
     return tab ? tab->page : nullptr;
+}
+
+// The address a page (or a frame) goes to, asked before anything is sent,
+// and again for each address a server sends it on to: a link's, made plain
+// (VoyagerFilter::plain). Who leads there is the page whose load was sent
+// on, else the one that is shown, else the one that opened this tab.
+std::pair<URL, DidFilterLinkDecoration> VoyagerChromeClient::applyLinkDecorationFilteringWithResult(const URL& url, LinkDecorationFilteringTrigger trigger) const
+{
+    RefPtr frame = m_tab.frame;
+    if (trigger != LinkDecorationFilteringTrigger::Navigation || !frame)
+        return { url, DidFilterLinkDecoration::No };
+    URL from = m_tab.openedFrom;
+    if (RefPtr document = frame->document(); document && document->url().protocolIsInHTTPFamily())
+        from = document->url();
+    if (RefPtr loader = frame->loader().provisionalDocumentLoader()) {
+        if (loader->isRequestFromClientOrUserInput())
+            from = { };
+        else if (auto& requester = loader->triggeringAction().requester(); requester && requester->topOrigin->data().toURL().protocolIsInHTTPFamily())
+            from = requester->topOrigin->data().toURL();
+    }
+    URL plain = VoyagerFilter::singleton().plain(url, from);
+    bool isOther = plain != url;
+    return { WTF::move(plain), isOther ? DidFilterLinkDecoration::Yes : DidFilterLinkDecoration::No };
 }
 
 // A page asks for files: the window shows its chooser (one at a time:
@@ -1122,7 +1154,13 @@ void engineSettingsCame(Engine*) { VoyagerFilter::singleton().settingsCame(); }
 int engineBlocking(Engine* engine, int id)
 {
     Tab* tab = tabOf(engine, id);
-    return tab && tab->page ? VoyagerFilter::singleton().state(*tab->page) : -1;
+    return tab && tab->page ? VoyagerFilter::singleton().state(*tab->page, VoyagerFilter::Ads) : -1;
+}
+
+int engineTracking(Engine* engine, int id)
+{
+    Tab* tab = tabOf(engine, id);
+    return tab && tab->page ? VoyagerFilter::singleton().state(*tab->page, VoyagerFilter::Trackers) : -1;
 }
 
 int loadInto(Tab* tab, const char* target)
@@ -1130,7 +1168,13 @@ int loadInto(Tab* tab, const char* target)
     URL url = urlOf(target);
     if (!tab || !url.isValid())
         return 0;
-    tab->frame->loader().load(FrameLoadRequest(*tab->frame, ResourceRequest(URL { url })));
+    // (The user goes there, no page: what the tab shows is not where from.)
+    tab->openedFrom = { };
+    ResourceRequest request { URL { url } };
+    request.setIsSameSite(true);
+    FrameLoadRequest load(*tab->frame, WTF::move(request));
+    load.setIsRequestFromClientOrUserInput();
+    tab->frame->loader().load(WTF::move(load));
     tab->dirty = true;
     return 1;
 }
@@ -1962,7 +2006,15 @@ static void pointerOnPage(Engine* engine, Tab& onTab, int kind, const IntPoint& 
         URL link = std::exchange(tab->heldLink, URL { });
         tab->heldLinkButton = MouseButton::None;
         if (Tab* behind = openTab(*engine, false)) {
-            behind->frame->loader().load(FrameLoadRequest(*behind->frame, ResourceRequest(URL { link })));
+            // (As the page's own link would be asked for: with where it is,
+            // and not as the other site's own request.)
+            ResourceRequest request { URL { link } };
+            if (RefPtr document = tab->frame->document()) {
+                behind->openedFrom = document->url();
+                FrameLoader::addSameSiteInfoToRequestIfNeeded(request, document.get());
+                request.setHTTPReferrer(SecurityPolicy::generateReferrerHeader(document->referrerPolicy(), link, tab->frame->loader().outgoingReferrerURL(), OriginAccessPatternsForWebProcess::singleton()));
+            }
+            behind->frame->loader().load(FrameLoadRequest(*behind->frame, WTF::move(request)));
             if (engine->trace)
                 fprintf(stderr, "voyager: link %s in tab %d behind\n", link.string().utf8().data(), behind->id);
         }
@@ -2537,7 +2589,7 @@ void gatherFacts(int argc, char** argv)
     const char* home = getenv("HOME");
     String settings = configHome && *configHome ? String::fromUTF8(configHome) : makeString(String::fromUTF8(home ? home : ""), "/.config"_s);
     addFact("Settings"_s, makeString(settings, "/mlx/appearance.conf (the desktop's colour scheme)"_s));
-    addFact("Ad blocking"_s, VoyagerFilter::singleton().facts());
+    addFact("Blocking"_s, VoyagerFilter::singleton().facts());
     addFact("Profile"_s, makeString(MlxProfile::dataDirectory(), " (local storage, IndexedDB, cookies)"_s));
     addFact("Cache"_s, makeString(MlxProfile::cacheDirectory(), " (the HTTP cache)"_s));
 }
@@ -2798,7 +2850,7 @@ int main(int argc, char** argv)
         engineChooser, engineChoose, engineSetDownloads, engineDownloadCount, engineDownload,
         engineDownloadPath, engineDownloadType, engineDownloadAction, engineRaised,
         enginePlace, engineBegin, engineLoadNumber, engineAttach, engineDetach,
-        engineFullscreen, engineSetFullscreen, engineSettingsCame, engineBlocking
+        engineFullscreen, engineSetFullscreen, engineSettingsCame, engineBlocking, engineTracking
     };
     // main's arguments, then the environment with MLX_CANVAS=cpu (the
     // window drawn into wl_shm buffers on the CPU, which the engine

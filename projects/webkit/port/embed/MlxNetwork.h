@@ -57,7 +57,8 @@ public:
 
     // A load run to its end on the calling thread (synchronous XHR):
     // redirects followed, the response and the data, or the error.
-    static void loadSynchronously(const ResourceRequest&, ResourceError&, ResourceResponse&, Vector<uint8_t>& data);
+    // (BLOCKS is asked of each address it is sent on to.)
+    static void loadSynchronously(const ResourceRequest&, ResourceError&, ResourceResponse&, Vector<uint8_t>& data, NOESCAPE const Function<bool(const URL&)>& blocks);
 
     // Where a body goes once a load is diverted, or a fetch's response
     // taken: each piece on a queue of the receiver's (false: stop, no more

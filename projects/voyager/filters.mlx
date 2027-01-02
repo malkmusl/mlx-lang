@@ -15,6 +15,11 @@
 //     ##.ad-banner                      an element not shown, on all pages
 //     a.de,~b.a.de###top                on these
 //     a.de#@#.ad-banner                 shown there all the same
+//     ||example.com^$removeparam=from   a name of an address' query that is
+//                                       taken out of it (cleaned)
+//
+// A list is one of ads or one of trackers, which are two switches: a load
+// is asked about with the ones that are on. Exceptions hold for both.
 //
 // What a list's line says beyond that (regular expressions, the texts of
 // elements, replaced answers) is left out whole, not half: SKIPPED counts
@@ -32,6 +37,10 @@ const list_module = @import("std.containers.array_list")
 const psl = @import("std.http.psl")
 
 pub const Bytes = list_module.ArrayList(u8)
+
+// What a list is of (one bit each, for a question about both).
+pub const ADS: u32 = 1
+pub const TRACKERS: u32 = 2
 
 // What is loaded (one bit each); POPUP: the page of a window that a page
 // opened.
@@ -55,6 +64,8 @@ pub const DOCUMENT: u32 = 4096
 pub const GENERIC_HIDE: u32 = 8192
 pub const ELEMENT_HIDE: u32 = 16384
 pub const GENERIC_BLOCK: u32 = 32768
+// A page's own address (for `cleaned`; a frame's is a SUBDOCUMENT).
+pub const PAGE: u32 = 65536
 
 // A rule's flags.
 const AT_HOST: u32 = 1
@@ -75,6 +86,16 @@ const Rule = struct {
     domainsLength: u32
     // The next one under the same word (its number and one; 0: none).
     next: u32
+}
+
+// A rule for a part of an address' query: its name (or, TEXT, some text in
+// it: a simple regular expression), at the place 0 every part.
+const Param = struct {
+    rule: Rule
+    at: u32
+    length: u32
+    text: bool
+    allow: bool
 }
 
 // An element not shown: its selector, and the sites it is meant for.
@@ -101,6 +122,7 @@ const Slot = struct {
 const PLAIN: u32 = 0x80000000
 
 const Rules = list_module.ArrayList(Rule)
+const Params = list_module.ArrayList(Param)
 const Hides = list_module.ArrayList(Hide)
 const Links = list_module.ArrayList(Link)
 const Slots = list_module.ArrayList(Slot)
@@ -122,7 +144,12 @@ const Side = struct {
 pub const Set = struct {
     text: Bytes
     rules: Rules
+    // What the list that is read is of.
+    reading: u32
+    // Blocking rules, the ads' and the trackers'.
     blocks: Side
+    trackers: Side
+    params: Params
     allows: Side
     popups: Side
     hides: Hides
@@ -155,7 +182,10 @@ pub fn make(size: usize) -> ?*Set {
     set.* = Set.{
         .text = Bytes.init(allocator),
         .rules = Rules.init(allocator),
+        .reading = ADS,
         .blocks = emptySide(),
+        .trackers = emptySide(),
+        .params = Params.init(allocator),
         .allows = emptySide(),
         .popups = emptySide(),
         .hides = Hides.init(allocator),
@@ -184,7 +214,9 @@ fn freeSide(side: *Side) -> void {
 pub fn free(set: *Set) -> void {
     set.*.text.clearAndFree()
     set.*.rules.clearAndFree()
+    set.*.params.clearAndFree()
     freeSide(&set.*.blocks)
+    freeSide(&set.*.trackers)
     freeSide(&set.*.allows)
     freeSide(&set.*.popups)
     set.*.hides.clearAndFree()
@@ -197,8 +229,10 @@ pub fn free(set: *Set) -> void {
     unsafe { std.heap.allocator().free(@ptrCast([*]u8, set), @sizeOf(Set), 16) }
 }
 
-// How many rules block, and how many hide.
+// How many rules block, how many hide, and how many clean addresses.
 pub fn blocking(set: *const Set) -> usize { return set.*.hosts + set.*.rules.count() }
+
+pub fn cleaning(set: *const Set) -> usize { return set.*.params.count() }
 
 pub fn hiding(set: *const Set) -> usize { return set.*.hides.count() }
 
@@ -300,8 +334,10 @@ fn place(table: *Table, hash: u32) -> ?*Slot {
 // ---------------------------------------------------------------------------
 // Reading lists
 
-// The rules of LIST added to SET. False without memory.
-pub fn add(set: *Set, list: []const u8) -> bool {
+// The rules of LIST, one of ads (ADS) or of TRACKERS, added to SET. False
+// without memory.
+pub fn add(set: *Set, list: []const u8, of: u32) -> bool {
+    set.*.reading = of
     const first = set.*.text.count()
     if first + list.length + 1 >= @intCast(usize, PLAIN) || !set.*.text.appendSlice(list) || !set.*.text.append(10) { return false }
     const text = set.*.text.items()
@@ -348,7 +384,7 @@ fn addLine(set: *Set, text: []const u8, start: usize, end: usize) -> bool {
 }
 
 fn addHost(set: *Set, text: []const u8, start: usize, end: usize) -> bool {
-    const slot = place(&set.*.blocks.hosts, nameHash(text[start..end]))
+    const slot = place(if set.*.reading == TRACKERS { &set.*.trackers.hosts } else { &set.*.blocks.hosts }, nameHash(text[start..end]))
     if slot == null { return false }
     set.*.hosts += 1
     // (What other rules say of the host is in this one.)
@@ -402,11 +438,15 @@ fn addRule(set: *Set, text: []const u8, startIn: usize, end: usize) -> bool {
     var rule = Rule.{ .at = 0, .length = 0, .flags = 0, .kinds = 0, .domains = 0, .domainsLength = 0, .next = 0 }
     const line = text[start..end]
     const options = optionsAt(line)
+    var param = Param.{ .rule = rule, .at = 0, .length = 0, .text = false, .allow = allow }
+    var isParam = false
+    var page = false
     var not: u32 = 0
     var at = options
     while at < line.length {
         var stop = at
-        while stop < line.length && line[stop] != 44 { stop += 1 }
+        // (A comma behind a \ is a regular expression's.)
+        while stop < line.length && (line[stop] != 44 || line[stop - 1] == 92) { stop += 1 }
         var option = line[at..stop]
         const no = option.length > 0 && option[0] == 126
         if no { option = option[1..option.length] }
@@ -424,7 +464,16 @@ fn addRule(set: *Set, text: []const u8, startIn: usize, end: usize) -> bool {
             // (A rule that blocks pages themselves, and nothing they load:
             // not the one the user goes to, but the one of a window that a
             // page opens.)
-            if !no { rule.kinds |= if allow { DOCUMENT } else { POPUP } }
+            page = !no
+            if no { not |= PAGE }
+        } else if std.text.same(option, "removeparam") {
+            isParam = true
+        } else if std.text.startsWith(option, "removeparam=") {
+            isParam = true
+            if !readParam(&param, line, start, at + 12, stop) {
+                set.*.skipped += 1
+                return true
+            }
         } else if std.text.startsWith(option, "domain=") || std.text.startsWith(option, "from=") {
             const from: usize = if option[0] == 100 { 7 } else { 5 }
             rule.domains = @intCast(u32, start + at + from)
@@ -441,6 +490,13 @@ fn addRule(set: *Set, text: []const u8, startIn: usize, end: usize) -> bool {
             return true
         }
         at = stop + 1
+    }
+    if isParam {
+        if page { rule.kinds |= PAGE }
+        if not != 0 { rule.kinds |= (LOADS | PAGE) & ~not }
+        if rule.kinds == 0 { rule.kinds = LOADS | PAGE }
+    } else if page {
+        rule.kinds |= if allow { DOCUMENT } else { POPUP }
     }
     if not != 0 { rule.kinds |= LOADS & ~not }
     if rule.kinds == 0 { rule.kinds = LOADS }
@@ -472,15 +528,50 @@ fn addRule(set: *Set, text: []const u8, startIn: usize, end: usize) -> bool {
     // (A pattern of nothing holds for every address, `*$ping,third-party`:
     // only where the options say for which loads, and an exception only with
     // a site it is for.)
-    if last == first && rule.domains == 0 && (allow || rule.kinds == LOADS && (rule.flags & (THIRD | FIRST)) == 0) {
+    if last == first && !isParam && rule.domains == 0 && (allow || rule.kinds == LOADS && (rule.flags & (THIRD | FIRST)) == 0) {
         set.*.skipped += 1
         return true
     }
     rule.at = @intCast(u32, start + first)
     rule.length = @intCast(u32, last - first)
+    if isParam {
+        // (Only addresses of pages and frames are cleaned.)
+        if (rule.kinds & (PAGE | SUBDOCUMENT)) == 0 { return true }
+        param.rule = rule
+        return set.*.params.append(param)
+    }
     if allow { return file(set, &set.*.allows, text, rule) }
     if (rule.kinds & POPUP) != 0 && !file(set, &set.*.popups, text, rule) { return false }
-    return if (rule.kinds & LOADS) != 0 { file(set, &set.*.blocks, text, rule) } else { true }
+    if (rule.kinds & LOADS) == 0 { return true }
+    return file(set, if set.*.reading == TRACKERS { &set.*.trackers } else { &set.*.blocks }, text, rule)
+}
+
+// What `removeparam=` names, in LINE (at LINESTART of the text) from AT to
+// END: a name, or a regular expression that is no more than texts to be
+// found in a part (/^utm_/, /pfx|adj/). False for another one, and for
+// "all but this" (~).
+fn readParam(param: *Param, line: []const u8, lineStart: usize, at: usize, end: usize) -> bool {
+    if at == end { return true }
+    if line[at] == 126 { return false }
+    var from = at
+    var to = end
+    if line[at] == 47 {
+        if end < at + 3 || line[end - 1] != 47 { return false }
+        from += 1
+        to -= 1
+        var index = from
+        while index < to {
+            const byte = line[index]
+            const start = index == from || line[index - 1] == 124
+            if !(isWord(byte) && byte != 37 || byte == 45 || byte == 95 || byte == 61 || byte == 58 || byte == 47 || byte == 124 && !start || byte == 94 && start) { return false }
+            index += 1
+        }
+        if line[to - 1] == 124 || line[to - 1] == 94 { return false }
+        param.*.text = true
+    }
+    param.*.at = @intCast(u32, lineStart + from)
+    param.*.length = @intCast(u32, to - from)
+    return true
 }
 
 const COMMON: [14][]const u8 = [14][]const u8{ "com", "www", "http", "https", "net", "org", "html", "js", "php", "de", "co", "css", "gif", "png" }
@@ -496,7 +587,7 @@ fn file(set: *Set, side: *Side, text: []const u8, ruleIn: Rule) -> bool {
     var host: usize = 0
     while host < pattern.length && isHost(pattern[host]) { host += 1 }
     if (rule.flags & IMPORTANT) != 0 { set.*.importants += 1 }
-    const more = (rule.flags & IMPORTANT) != 0 || (rule.domains != 0 && side == &set.*.blocks)
+    const more = (rule.flags & IMPORTANT) != 0 || (rule.domains != 0 && side != &set.*.allows && side != &set.*.popups)
     if (rule.flags & AT_HOST) != 0 && !more && host > 0 && host < pattern.length && (pattern[host] == 47 || pattern[host] == 94 || pattern[host] == 58) {
         const slot = place(&side.*.hosts, nameHash(pattern[0..host]))
         if slot == null { return false }
@@ -685,6 +776,9 @@ fn ownerOf(host: []const u8) -> []const u8 {
     const start = psl.registrableStart(host)
     return if start >= host.length { host } else { host[start..host.length] }
 }
+
+// The site HOST is one of: its owner's part of the name.
+pub fn siteOf(host: []const u8) -> []const u8 { return ownerOf(host) }
 
 // Whether a page of HOST is one that DOMAINS (names apart by SEPARATOR, ~
 // before one it is not for) means: the longest name that it lies under
@@ -899,17 +993,97 @@ fn loadOf(address: []const u8, page: []const u8, kind: u32) -> Load {
 }
 
 // Whether the load of ADDRESS, a KIND, for the page (or the frame) at PAGE
-// is not to be made. SAYS is what pageSays said of the tab's page.
-pub fn blocks(set: *const Set, address: []const u8, page: []const u8, kind: u32, says: u32) -> bool {
-    if (says & DOCUMENT) != 0 { return false }
+// is not to be made, asked of the lists of WHAT (ADS, TRACKERS or both):
+// ADS or TRACKERS, the one whose list says so, or 0. SAYS is what pageSays
+// said of the tab's page.
+pub fn blocks(set: *const Set, address: []const u8, page: []const u8, kind: u32, says: u32, what: u32) -> u32 {
+    if (says & DOCUMENT) != 0 { return 0 }
     var load = loadOf(address, page, kind)
-    if load.hostEnd == load.hostStart { return false }
+    if load.hostEnd == load.hostStart { return 0 }
     load.onlyMeant = (says & GENERIC_BLOCK) != 0
-    const side = if kind == POPUP { &set.*.popups } else { &set.*.blocks }
-    if set.*.importants != 0 && found(set, side, &load, IMPORTANT) != 0 { return true }
-    if found(set, side, &load, 0) == 0 { return false }
+    const ads = if kind == POPUP { &set.*.popups } else { &set.*.blocks }
+    const trackers = kind != POPUP && (what & TRACKERS) != 0
+    if set.*.importants != 0 {
+        if (what & ADS) != 0 && found(set, ads, &load, IMPORTANT) != 0 { return ADS }
+        if trackers && found(set, &set.*.trackers, &load, IMPORTANT) != 0 { return TRACKERS }
+    }
+    var by: u32 = 0
+    if (what & ADS) != 0 && found(set, ads, &load, 0) != 0 { by = ADS } else if trackers && found(set, &set.*.trackers, &load, 0) != 0 { by = TRACKERS }
+    if by == 0 { return 0 }
     load.onlyMeant = false
-    return found(set, &set.*.allows, &load, 0) == 0
+    return if found(set, &set.*.allows, &load, 0) == 0 { by } else { 0 }
+}
+
+// Whether PARAM names PART (`name=value`) of a query.
+fn isNamed(param: *const Param, text: []const u8, part: []const u8) -> bool {
+    if param.*.at == 0 { return true }
+    const wanted = text[@intCast(usize, param.*.at)..@intCast(usize, param.*.at + param.*.length)]
+    if !param.*.text {
+        if part.length < wanted.length || (part.length > wanted.length && part[wanted.length] != 61) { return false }
+        return std.text.same(part[0..wanted.length], wanted)
+    }
+    var at: usize = 0
+    while at < wanted.length {
+        var stop = at
+        while stop < wanted.length && wanted[stop] != 124 { stop += 1 }
+        if wanted[at] == 94 {
+            if std.text.startsWith(part, wanted[at + 1..stop]) { return true }
+        } else if std.text.contains(part, wanted[at..stop]) {
+            return true
+        }
+        at = stop + 1
+    }
+    return false
+}
+
+// ADDRESS without the parts of its query that say where someone came from,
+// into INTO: false when it has none. KIND is PAGE, or SUBDOCUMENT for a
+// frame's; FROM is the page that leads there ("" for none). (Asked once for
+// a page that is gone to, not for each of its loads: all rules are tried.)
+pub fn cleaned(set: *const Set, address: []const u8, from: []const u8, kind: u32, into: *Bytes) -> bool {
+    var query: usize = 0
+    while query < address.length && address[query] != 63 && address[query] != 35 { query += 1 }
+    if query >= address.length || address[query] == 35 { return false }
+    query += 1
+    var end = query
+    while end < address.length && address[end] != 35 { end += 1 }
+    if end == query { return false }
+    const text = set.*.text.items()
+    // (A rule's `domain=` is the site that is gone to, as it is there that
+    // the name means what the rule says.)
+    var load = loadOf(address, if from.length == 0 { address } else { from }, kind)
+    if load.hostEnd == load.hostStart { return false }
+    _ = partyOf(&load)
+    load.page = address[load.hostStart..load.hostEnd]
+    into.*.clearRetainingCapacity()
+    _ = into.*.appendSlice(address[0..query])
+    var gone = false
+    var any = false
+    var at = query
+    while at < end {
+        var stop = at
+        while stop < end && address[stop] != 38 { stop += 1 }
+        const part = address[at..stop]
+        at = stop + 1
+        var out = false
+        var kept = part.length == 0
+        for param in set.*.params.items() {
+            if kept { break }
+            if (out && !param.allow) || !isNamed(&param, text, part) || !holds(set, &param.rule, &load) { continue }
+            if param.allow { kept = true } else { out = true }
+        }
+        if out && !kept {
+            gone = true
+            continue
+        }
+        if any { _ = into.*.append(38) }
+        _ = into.*.appendSlice(part)
+        any = true
+    }
+    // (Its question mark goes with the last part.)
+    if !any { _ = into.*.resize(query - 1) }
+    _ = into.*.appendSlice(address[end..address.length])
+    return gone
 }
 
 // What the exceptions say of the page at ADDRESS whole: DOCUMENT,

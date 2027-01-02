@@ -62,6 +62,9 @@ public:
     FloatSize availableScreenSize() const override;
     FloatSize overrideScreenSize() const override { return screenSize(); }
     FloatSize overrideAvailableScreenSize() const override { return availableScreenSize(); }
+    // (A page whose scripts are not told of the real screen, MlxPrivacy.h:
+    // one as large as the page, in its frames too.)
+    FloatSize screenSizeForFingerprintingProtections(const LocalFrame&, FloatSize) const override;
 
     void focus() override { }
     void unfocus() override { }

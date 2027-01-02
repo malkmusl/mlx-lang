@@ -6,10 +6,13 @@
 #include "DataListSuggestionPicker.h"
 #include "DateTimeChooser.h"
 #include "Icon.h"
+#include "LocalFrame.h"
+#include "LocalFrameView.h"
 #include "Page.h"
 #include "PopupMenu.h"
 #include "SearchPopupMenu.h"
 #include "Settings.h"
+#include "StorageBlockingPolicy.h"
 #include "TextIndicator.h"
 #include "port/platform/mlx/PlatformScreenMlx.h"
 #include <wtf/TZoneMallocInlines.h>
@@ -72,6 +75,13 @@ void MlxChromeClient::configure(Settings& settings)
     settings.setPermissionsAPIEnabled(true);
     settings.setDataTransferItemsEnabled(true);
     settings.setCompressionStreamEnabled(true);
+    // The stores of a site embedded in another's page are asked for as such:
+    // the caches keep them apart for every page, MlxStorage.cpp where the
+    // page is protected (MlxPrivacy.h). None is refused.
+    settings.setStorageBlockingPolicy(StorageBlockingPolicy::BlockThirdParty);
+    // (window.cookieStore would be there and refuse everything: pages then do
+    // without document.cookie, which works.)
+    settings.setCookieStoreAPIEnabled(false);
     // WebKit's quirks for the sites it knows (Quirks.cpp), as its browsers
     // have them.
     settings.setNeedsSiteSpecificQuirks(true);
@@ -93,6 +103,13 @@ FloatSize MlxChromeClient::screenSize() const
 {
     const auto& screen = mlxScreen();
     return screen.rect.isEmpty() ? m_window.size() : screen.rect.size();
+}
+
+FloatSize MlxChromeClient::screenSizeForFingerprintingProtections(const LocalFrame& frame, FloatSize real) const
+{
+    RefPtr main = dynamicDowncast<LocalFrame>(frame.mainFrame());
+    RefPtr view = main ? main->view() : nullptr;
+    return view ? FloatSize { view->unobscuredContentRectIncludingScrollbars().size() } : real;
 }
 
 FloatSize MlxChromeClient::availableScreenSize() const

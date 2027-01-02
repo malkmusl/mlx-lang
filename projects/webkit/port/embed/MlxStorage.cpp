@@ -1,11 +1,13 @@
 // Web storage of the Mlx port's embedding (MlxStorage.h).
 #include "config.h"
 #include "MlxStorage.h"
+#include "MlxPrivacy.h"
 
 #include "Document.h"
 #include "LocalDOMWindow.h"
 #include "LocalFrame.h"
 #include "Page.h"
+#include "RegistrableDomain.h"
 #include "SQLiteDatabase.h"
 #include "SQLiteStatement.h"
 #include "SQLiteTransaction.h"
@@ -217,8 +219,10 @@ private:
             return;
         }
         RefPtr source = window ? window->optionalLocalStorage() : nullptr;
-        StorageEventDispatcher::dispatchLocalStorageEvents(key, oldValue, newValue, nullptr, origin, url, [source](Storage& storage) {
-            return &storage == source.get();
+        // (The origin's windows elsewhere may have another storage: one
+        // embedded in a page that keeps it apart.)
+        StorageEventDispatcher::dispatchLocalStorageEvents(key, oldValue, newValue, nullptr, origin, url, [this, source](Storage& storage) {
+            return &storage == source.get() || &storage.area() != this;
         });
     }
 
@@ -290,6 +294,18 @@ public:
         return adoptRef(*new MlxStorageNamespace(type, quota, sessionID, directory, WTF::move(topLevelOrigin)));
     }
 
+    // The local storage of what is embedded in TOPLEVELORIGIN's pages and is
+    // not of that origin: that of the page's site (APART), while the page is
+    // protected (MlxPrivacy.h); else, and for the site's other origins, the
+    // ordinary one.
+    static Ref<MlxStorageNamespace> createEmbedded(unsigned quota, PAL::SessionID sessionID, const SecurityOrigin& topLevelOrigin, StorageNamespace& ordinary, StorageNamespace& apart)
+    {
+        Ref embedded = create(StorageType::Local, quota, sessionID, String(), RefPtr { &topLevelOrigin });
+        embedded->m_ordinary = &ordinary;
+        embedded->m_apart = &apart;
+        return embedded;
+    }
+
 private:
     MlxStorageNamespace(StorageType type, unsigned quota, PAL::SessionID sessionID, const String& directory, RefPtr<const SecurityOrigin>&& topLevelOrigin)
         : m_type(type)
@@ -302,6 +318,10 @@ private:
 
     Ref<StorageArea> storageArea(const SecurityOrigin& origin) final
     {
+        if (m_ordinary) {
+            bool isOwn = RegistrableDomain { m_topLevelOrigin->data() } == RegistrableDomain { origin.data() };
+            return (isOwn || !MlxPrivacy::isProtected(m_topLevelOrigin->toURL()) ? m_ordinary : m_apart)->storageArea(origin);
+        }
         return m_areas.ensure(origin.data(), [&] {
             String path;
             if (!m_directory.isNull())
@@ -329,12 +349,17 @@ private:
     PAL::SessionID m_sessionID;
     String m_directory;
     RefPtr<const SecurityOrigin> m_topLevelOrigin;
+    RefPtr<StorageNamespace> m_ordinary;
+    RefPtr<StorageNamespace> m_apart;
     HashMap<SecurityOriginData, Ref<MlxStorageArea>> m_areas;
 };
 
 struct MlxStorageNamespaceProvider::State {
     // Each page's session storage, a namespace a top-level origin.
     HashMap<const Page*, HashMap<SecurityOriginData, Ref<StorageNamespace>>> sessions;
+    // The local storage, and that of the sites embedded in a site's pages.
+    RefPtr<StorageNamespace> local;
+    HashMap<String, Ref<StorageNamespace>> embedded;
 };
 
 Ref<MlxStorageNamespaceProvider> MlxStorageNamespaceProvider::create(const String& directory)
@@ -395,15 +420,24 @@ void MlxStorageNamespaceProvider::cloneSessionStorageNamespaceForPage(Page& sour
 Ref<StorageNamespace> MlxStorageNamespaceProvider::createLocalStorageNamespace(unsigned quota, PAL::SessionID sessionID)
 {
     // (An ephemeral session's local storage is in memory.)
+    if (m_state->local)
+        return *m_state->local;
     String directory = sessionID.isEphemeral() ? String() : m_directory;
     if (storageTracing())
         fprintf(stderr, "storage: local storage in %s\n", directory.isNull() ? "memory" : directory.utf8().data());
-    return MlxStorageNamespace::create(StorageType::Local, quota, sessionID, directory, nullptr);
+    m_state->local = MlxStorageNamespace::create(StorageType::Local, quota, sessionID, directory, nullptr);
+    return *m_state->local;
 }
 
 Ref<StorageNamespace> MlxStorageNamespaceProvider::createTransientLocalStorageNamespace(SecurityOrigin& topLevelOrigin, unsigned quota, PAL::SessionID sessionID)
 {
-    return MlxStorageNamespace::create(StorageType::TransientLocal, quota, sessionID, String(), RefPtr<const SecurityOrigin> { &topLevelOrigin });
+    // (One for the site, whichever of its origins the page is of: a folder.)
+    String site = RegistrableDomain { topLevelOrigin.data() }.string();
+    Ref apart = m_state->embedded.ensure(site, [&] {
+        String directory = sessionID.isEphemeral() || m_directory.isNull() ? String() : FileSystem::pathByAppendingComponent(m_directory, site);
+        return Ref<StorageNamespace> { MlxStorageNamespace::create(StorageType::Local, quota, sessionID, directory, nullptr) };
+    }).iterator->value;
+    return MlxStorageNamespace::createEmbedded(quota, sessionID, topLevelOrigin, createLocalStorageNamespace(quota, sessionID), apart);
 }
 
 } // namespace WebCore

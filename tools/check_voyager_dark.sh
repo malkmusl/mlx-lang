@@ -40,7 +40,7 @@
 #     and logs, kept in DIR; PART: 1 to 9, all by default)
 set -uo pipefail
 # (No ad lists fetched from their server: tools/check_voyager_filters.sh.)
-export VOYAGER_BLOCK_ADS=0
+export VOYAGER_BLOCK_ADS=0 VOYAGER_BLOCK_TRACKERS=0
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$repo_root"

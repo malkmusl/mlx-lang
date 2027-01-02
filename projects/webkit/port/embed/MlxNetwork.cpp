@@ -3,6 +3,7 @@
 #include "MlxNetwork.h"
 
 #include "MlxContentFilter.h"
+#include "MlxPrivacy.h"
 
 #include "BlobRegistry.h"
 #include "BlobRegistryImpl.h"
@@ -107,6 +108,9 @@ struct Outgoing {
     CString url;
     CString headers;
     CString partition;
+    // Whose cookies are meant ("": everybody's), and who asks.
+    CString jar;
+    uint32_t standing { 0 };
     Vector<uint8_t> body;
     bool hasBody { false };
     bool withCookies { true };
@@ -210,6 +214,8 @@ static Vector<uint8_t> bodyBytes(FormData& formData)
 static Outgoing outgoingFor(const ResourceRequest& request)
 {
     Outgoing outgoing;
+    // (A load that is no page's, a download's for one, is its own.)
+    const URL& top = request.firstPartyForCookies().isNull() ? request.url() : request.firstPartyForCookies();
     outgoing.cacheMode = cacheModeFor(request);
     String method = request.httpMethod();
     outgoing.method = (method.isEmpty() ? "GET"_s : method).utf8();
@@ -218,13 +224,27 @@ static Outgoing outgoingFor(const ResourceRequest& request)
     for (auto& field : request.httpHeaderFields()) {
         if (clientWritesHeader(field.key))
             continue;
-        headers.append(field.key, ": "_s, field.value, "\r\n"_s);
+        // (A page that is gone to was told where from: MlxPrivacy::willSend.)
+        if (!request.isTopSite() && equalLettersIgnoringASCIICase(field.key, "referer"_s))
+            headers.append(field.key, ": "_s, MlxPrivacy::referrerFor(top, request.url(), field.value), "\r\n"_s);
+        else
+            headers.append(field.key, ": "_s, field.value, "\r\n"_s);
     }
+    // (Here and not among the request's own, which a server of another site
+    // would be asked about first.)
+    if (MlxPrivacy::isProtected(top))
+        headers.append("Sec-GPC: 1\r\n"_s);
     outgoing.headers = headers.toString().utf8();
     // (Requests made for two sites share no connection, by which a server
     // could tell that they come from one browser.)
-    outgoing.partition = RegistrableDomain { request.firstPartyForCookies() }.string().utf8();
+    outgoing.partition = RegistrableDomain { top }.string().utf8();
     outgoing.withCookies = request.allowCookies();
+    if (MlxPrivacy::isApart(top, request.url()))
+        outgoing.jar = outgoing.partition;
+    if (!request.isSameSiteUnspecified() && !request.isSameSite())
+        outgoing.standing |= MLXWEB_CROSS_SITE;
+    if (request.isTopSite())
+        outgoing.standing |= MLXWEB_NAVIGATION;
     switch (request.priority()) {
     case ResourceLoadPriority::VeryHigh:
         outgoing.urgency = 0;
@@ -279,6 +299,8 @@ template<typename Client> static size_t startExchange(Client& client, const Outg
     request.withCookies = outgoing.withCookies;
     request.urgency = outgoing.urgency;
     request.incremental = outgoing.incremental;
+    request.standing = outgoing.standing;
+    request.jar = outgoing.jar.data();
     request.context = reinterpret_cast<uintptr_t>(&client);
     request.onHead = reinterpret_cast<const void*>(onHead);
     request.onData = reinterpret_cast<const void*>(onData);
@@ -520,6 +542,10 @@ static ResourceRequest redirected(const ResourceRequest& request, const Resource
         nextRequest.clearHTTPAuthorization();
         nextRequest.clearHTTPOrigin();
     }
+    // (Sent on to another site once, it is no site's own request any more:
+    // as CachedResourceLoader has it for the loads it makes.)
+    if (!areRegistrableDomainsEqual(request.url(), nextRequest.url()))
+        nextRequest.setIsSameSite(false);
     if (!nextRequest.url().protocolIs("https"_s) && WTF::protocolIs(nextRequest.httpReferrer(), "https"_s))
         nextRequest.clearHTTPReferrer();
     return nextRequest;
@@ -1350,7 +1376,7 @@ private:
 
 }
 
-void MlxNetwork::loadSynchronously(const ResourceRequest& original, ResourceError& error, ResourceResponse& response, Vector<uint8_t>& data)
+void MlxNetwork::loadSynchronously(const ResourceRequest& original, ResourceError& error, ResourceResponse& response, Vector<uint8_t>& data, NOESCAPE const Function<bool(const URL&)>& blocks)
 {
     ResourceRequest request = original;
     for (unsigned redirects = 0; ; ++redirects) {
@@ -1374,6 +1400,10 @@ void MlxNetwork::loadSynchronously(const ResourceRequest& original, ResourceErro
         }
         if (redirects >= maximumRedirects) {
             error = ResourceError(String(errorDomain), 6, request.url(), "Too many redirects"_s);
+            return;
+        }
+        if (blocks(next.url())) {
+            error = MlxContentFilter::blockedError(next.url());
             return;
         }
         request = WTF::move(next);

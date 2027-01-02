@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Voyager's ad blocker (projects/voyager/README.md "Ads and trackers"):
+# Voyager's blocker of ads and trackers (projects/voyager/README.md "Ads and
+# trackers"):
 #
 #   1. projects/voyager/tests/filters.mlx and darkness.mlx: the lists' format,
 #      what a rule says of an address, the switches in voyager.conf.
@@ -16,9 +17,18 @@
 #   4. block-ads = off: nothing is asked of a list's server.
 #   5. What YouTube's pages are told is given to them without its ads (the
 #      script blocklists.mlx has for them, here in the page itself).
+#   6. A site led to from another, which it embeds (tests/trackers.html): the
+#      link says nothing of who followed it, the tracker's script does not
+#      come, the embedded site finds nothing it left elsewhere (cookies,
+#      local storage, a database) and elsewhere nothing it left here, here it
+#      finds that again; it hears the page's site, not its address, and that
+#      the user does not want to be followed. SameSite cookies go where they
+#      belong. The eye clicked: that site is left alone; Ctrl+Shift+P: no
+#      site's trackers are blocked. block-trackers = off: all of it is as the
+#      pages wanted it.
 #
 #   tools/check_voyager_filters.sh [--voyager PROGRAM] [--keep DIR]
-#     (Voyager built before: ./mlx build webkit-mlx-voyager. Under a
+#     (Voyager built before: ./mlx build webkit-mlx-voyager. About a
 #     minute: the parts run at the same time.)
 set -uo pipefail
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
@@ -74,7 +84,7 @@ echo "ok   the lists' rules and the switches in voyager.conf"
 [[ -s "$work/youtube.js" ]] || fail "there is no script for YouTube"
 
 cat > "$work/server.py" << 'SERVER'
-import base64, hashlib, http.server, sys
+import base64, hashlib, http.server, json, sys
 page, youtube, log = open(sys.argv[1]).read(), open(sys.argv[2]).read(), open(sys.argv[3], "w", buffering=1)
 LIST = """[Adblock Plus 2.0]
 ! The check's list.
@@ -86,6 +96,11 @@ LIST = """[Adblock Plus 2.0]
 127.0.0.1##.own-ad
 127.0.0.1#@#.ad-kept
 """
+TRACKERS = """[Adblock Plus 2.0]
+! The check's list of trackers.
+/track/*
+"""
+tests = sys.argv[1].rpartition("/")[0]
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     def log_message(self, *_): pass
@@ -110,6 +125,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/inner.html": self.give("text/html", "<style>div{height:9px}</style><div id=a class=ad-box></div><script>shown = getComputedStyle(a).display !== 'none'</script>")
         elif path == "/still.html": self.give("text/html", "<!doctype html><style>div{height:90px}</style><div class=ad-box></div>")
         elif path == "/list.txt": self.give("text/plain", LIST)
+        elif path == "/trackers.txt": self.give("text/plain", TRACKERS)
+        elif path == "/track/first.js": self.give("text/javascript", "tracked = 1")
+        elif path == "/heard.json":
+            heard = json.dumps({name.lower(): value for name, value in self.headers.items()})
+            self.give("application/json", heard, 200, [("Access-Control-Allow-Origin", self.headers.get("Origin", "*")), ("Access-Control-Allow-Credentials", "true")])
+        elif path.startswith("/trackers"):
+            # (Two sites, one server: the other one's address.)
+            mine, _, port = self.headers["Host"].rpartition(":")
+            other = "http://%s:%s" % ("localhost" if mine == "127.0.0.1" else "127.0.0.1", port)
+            cookies = []
+            if path == "/trackers-other.html" and who != "back":
+                cookies = ["own=1; Max-Age=3600", "lax=1; Max-Age=3600; SameSite=Lax", "strict=1; Max-Age=3600; SameSite=Strict", "hidden=server; Max-Age=3600; HttpOnly"]
+            text = open(tests + path).read().replace("OTHER", other).replace("COOKIE", self.headers.get("Cookie", ""))
+            self.give("text/html", text, 200, [("Set-Cookie", cookie) for cookie in cookies])
         elif path == "/go": self.give("text/plain", "", 302, [("Location", "/ads/after")])
         elif path == "/ads/banner.js": self.give("text/javascript", "banner = 1")
         elif path == "/ads/allowed.js": self.give("text/javascript", "allowed = 1")
@@ -140,11 +169,11 @@ start() {
     local home=$work/home-$name
     mkdir -p "$home/config/mlx"
     echo "color-scheme = light" > "$home/config/mlx/appearance.conf"
-    { echo "block-lists = $host/list.txt"; echo "${3:-}"; } > "$home/config/mlx/voyager.conf"
+    { echo "block-lists = $host/list.txt"; echo "tracker-lists = $host/trackers.txt"; echo "${3:-}"; } > "$home/config/mlx/voyager.conf"
     cat > "$work/$name.run" << RUN
 #!/bin/sh
 export VOYAGER_TRACE=1
-exec "$voyager" "$host/$page" 2> "$work/$name.log"
+exec "$voyager" "$([[ $page == http* ]] && echo "$page" || echo "$host/$page")" 2> "$work/$name.log"
 RUN
     chmod +x "$work/$name.run"
     (
@@ -159,8 +188,11 @@ RUN
 reload() { echo "down 29"; echo "down 19"; echo "up 19"; echo "up 29"; }
 all_sites() { echo "down 29"; echo "down 42"; echo "down 30"; echo "up 30"; echo "up 42"; echo "up 29"; }
 enter() { echo "down 28"; echo "up 28"; }
-# (The shield is the toolbar's last button, as the window opens there.)
-shield="1437 43"
+all_trackers() { echo "down 29"; echo "down 42"; echo "down 25"; echo "up 25"; echo "up 42"; echo "up 29"; }
+# (The eye is the toolbar's last button, as the window opens there, the
+# shield the one before it.)
+eye="1437 43"
+shield="1400 43"
 {
     echo "wait 9000"; reload; echo "wait 3000"; enter; echo "wait 1000"
     echo "pointer $shield"; echo "wait 1500"; echo "shot $work/tip.ppm"; echo "press 272"; echo "release 272"; echo "wait 3500"; echo "shot $work/alone.ppm"
@@ -169,9 +201,17 @@ shield="1437 43"
 { echo "wait 9000"; all_sites; echo "wait 3500"; all_sites; echo "wait 3500"; echo "close"; } > "$work/all.script"
 { echo "wait 9000"; echo "close"; } > "$work/off.script"
 { echo "wait 9000"; reload; echo "wait 3000"; echo "close"; } > "$work/youtube.script"
+{
+    echo "wait 16000"; echo "pointer $eye"; echo "wait 1500"; echo "shot $work/eye.ppm"; echo "press 272"; echo "release 272"; echo "wait 4000"
+    echo "press 272"; echo "release 272"; echo "wait 4000"; all_trackers; echo "wait 4000"; echo "close"
+} > "$work/trackers.script"
+{ echo "wait 16000"; echo "close"; } > "$work/followed.script"
+other=http://localhost:${host##*:}
+start trackers "$other/trackers-other.html"
+start followed "$other/trackers-other.html" "block-trackers = off"
 start site "page.html?site"
 start all "page.html?all"
-start off "page.html?off" "block-ads = off"
+start off "page.html?off" "block-ads = off"$'\n'"block-trackers = off"
 start youtube "youtube.html?youtube"
 wait $(jobs -p | grep -vx "$server")
 
@@ -203,11 +243,42 @@ echo "ok   the shield leaves one site alone, Ctrl+Shift+A all"
 log=$work/off.log
 [[ "$(titles off | tail -1)" == "$whole"* ]] || fail "block-ads = off blocks"
 ! grep -q "^voyager: list " "$log" || fail "block-ads = off fetches a list"
-[[ "$(grep -c '^/list.txt' "$work/server.log")" == 3 ]] || fail "the list was asked for $(grep -c '^/list.txt' "$work/server.log") times by three windows"
-echo "ok   block-ads = off: nothing blocked, no list asked for"
+[[ "$(grep -c '^/list.txt' "$work/server.log")" == 5 ]] || fail "the list was asked for $(grep -c '^/list.txt' "$work/server.log") times by five windows"
+[[ "$(grep -c '^/trackers.txt' "$work/server.log")" == 4 ]] || fail "the trackers' list was asked for $(grep -c '^/trackers.txt' "$work/server.log") times by four windows"
+echo "ok   both off: nothing blocked, no list asked for"
 # 5
 log=$work/youtube.log
 [[ "$(titles youtube | tail -1)" == "$without player1 first1 pixel0 data1" ]] || fail "YouTube's page is told of ads: $(titles youtube | tail -1)"
 [[ "$(titles off | tail -1)" == "$whole player3 first0 pixel1 data1" ]] || fail "another page is told less: $(titles off | tail -1)"
 echo "ok   YouTube's pages are told of no ads"
+# 6
+log=$work/trackers.log
+said=$(sed -n 's/^voyager: title trackers: *//p' "$log")
+apart="tracker0 named0 kept1 gpc1 screen1 noise1 steady1 whole0 site1 asked1 ownSent0 laxSent0 ownRead0 ownStored0 ownBase0"
+known="tracker1 named0 kept1 gpc0 screen0 noise0 steady1 whole1 site1 asked0 ownSent1 laxSent0 ownRead1 ownStored1 ownBase0"
+line() { sed -n "$1p" <<< "$said"; }
+[[ "$(line 1)" == "$apart hereSent0 hereStored0 hereBase0 laxHere0 from0" ]] || fail "a page and a site embedded in it know of each other: $(line 1)"
+[[ "$(line 2)" == "back own1 lax1 strict0 strictRead1 hidden1 here0" ]] || fail "the other site by itself: $(line 2)"
+[[ "$(line 3)" == "$apart hereSent1 hereStored1 hereBase1 laxHere0 from0" ]] || fail "what the embedded site left there is not there again: $(line 3)"
+! grep -qx '/ping keep=1&back' "$work/server.log" || fail "an <a ping> was sent"
+python3 -I - "$work/home-trackers" << 'STORED' || fail "the profile does not keep the stores apart"
+import pathlib, sqlite3, sys
+home = pathlib.Path(sys.argv[1])
+file = next(home.rglob("cookies.sqlite"))
+rows = sqlite3.connect(f"file:{file}?mode=ro", uri=True).execute("SELECT name, host, site FROM moz_partitioned").fetchall()
+# (One for its own site only is not taken there; the script's `hidden` is not
+# the server's, which it may not write over and cannot know of.)
+assert sorted(rows) == [("here", "localhost", "127.0.0.1"), ("hidden", "localhost", "127.0.0.1")], rows
+assert [one.parent.name for one in home.rglob("LocalStorage/*/*.localstorage")] == ["127.0.0.1"], list(home.rglob("*.localstorage"))
+STORED
+echo "ok   a site embedded in another's page does not know the user from elsewhere, nor from a link"
+[[ "$(line 4)" == "$known "*" from1" ]] || fail "the page of a site left alone says $(line 4)"
+[[ "$(line 5)" == "$apart "* ]] || fail "the eye clicked again did not begin it again: $(line 5)"
+[[ "$(line 6)" == "$known "* ]] || fail "Ctrl+Shift+P did not stop it: $(line 6)"
+log=$work/followed.log
+said=$(sed -n 's/^voyager: title trackers: *//p' "$log")
+[[ "$(line 1)" == "${known/named0/named1} hereSent0 hereStored0 hereBase0 laxHere0 from1" ]] || fail "block-trackers = off blocks: $(line 1)"
+[[ "$(line 2)" == "back own1 lax1 strict0 strictRead1 hidden1 here1" ]] || fail "block-trackers = off, the other site by itself: $(line 2)"
+grep -q '^/ping keep=1&back&fbclid' "$work/server.log" || fail "block-trackers = off sends no <a ping>"
+echo "ok   the eye leaves one site alone, Ctrl+Shift+P and block-trackers = off all"
 echo "all checks passed"

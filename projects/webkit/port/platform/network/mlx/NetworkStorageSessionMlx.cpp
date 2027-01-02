@@ -18,8 +18,11 @@
 #include "CookieStoreGetOptions.h"
 #include "HTTPCookieAcceptPolicy.h"
 #include "NetworkingContext.h"
+#include "RegistrableDomain.h"
+#include "SameSiteInfo.h"
 #include "port/MlxWebPort.h"
 #include "port/embed/MlxNetwork.h"
+#include "port/embed/MlxPrivacy.h"
 #include <wtf/CompletionHandler.h>
 #include <wtf/WorkQueue.h>
 #include <wtf/text/CString.h>
@@ -47,14 +50,31 @@ HTTPCookieAcceptPolicy NetworkStorageSession::cookieAcceptPolicy() const
     return HTTPCookieAcceptPolicy::AlwaysAccept;
 }
 
+// Whose cookies a document of URL on the page TOP reads and writes, and who
+// it is for SameSite ones, as MlxNetwork.cpp has it for a request.
+struct Reader {
+    CString jar;
+    uint32_t standing { 0 };
+};
+
+static Reader readerOf(const URL& top, const SameSiteInfo& info, const URL& url)
+{
+    Reader reader;
+    if (MlxPrivacy::isApart(top, url))
+        reader.jar = RegistrableDomain { top }.string().utf8();
+    reader.standing = (info.isSameSite ? 0 : MLXWEB_CROSS_SITE) | (info.isTopSite ? MLXWEB_NAVIGATION : 0);
+    return reader;
+}
+
 // The jar's cookies for URL (FOR_HTTP false: none of the HttpOnly ones),
 // as a Cookie header lists them.
-static String jarCookies(const URL& url, bool forHttp)
+static String jarCookies(const URL& top, const SameSiteInfo& info, const URL& url, bool forHttp)
 {
     String cookies;
     CString target = url.string().utf8();
+    auto reader = readerOf(top, info, url);
     MlxNetwork::queue().dispatchSync([&] {
-        char* text = mlxweb_cookies_for(target.data(), forHttp ? 1 : 0);
+        char* text = mlxweb_cookies_for(target.data(), reader.jar.data(), reader.standing, forHttp ? 1 : 0);
         if (text) {
             cookies = String::fromUTF8(text);
             mlxweb_text_release(text);
@@ -75,12 +95,13 @@ void NetworkStorageSession::setCookies(const Vector<Cookie>&, const URL&, const 
 {
 }
 
-void NetworkStorageSession::setCookiesFromDOM(const URL&, const SameSiteInfo&, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, ApplyTrackingPrevention, RequiresScriptTrackingPrivacy, const String& cookieString, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
+void NetworkStorageSession::setCookiesFromDOM(const URL& firstParty, const SameSiteInfo& sameSiteInfo, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, ApplyTrackingPrevention, RequiresScriptTrackingPrivacy, const String& cookieString, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
 {
     CString target = url.string().utf8();
     CString line = cookieString.utf8();
+    auto reader = readerOf(firstParty, sameSiteInfo, url);
     MlxNetwork::queue().dispatchSync([&] {
-        mlxweb_cookie_set(target.data(), line.data());
+        mlxweb_cookie_set(target.data(), reader.jar.data(), reader.standing, line.data());
     });
 }
 
@@ -139,9 +160,9 @@ void NetworkStorageSession::getHostnamesWithCookies(HashSet<String>&)
 {
 }
 
-std::pair<String, bool> NetworkStorageSession::cookiesForDOM(const URL&, const SameSiteInfo&, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, IncludeSecureCookies, ApplyTrackingPrevention, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
+std::pair<String, bool> NetworkStorageSession::cookiesForDOM(const URL& firstParty, const SameSiteInfo& sameSiteInfo, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, IncludeSecureCookies, ApplyTrackingPrevention, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
 {
-    return { jarCookies(url, false), false };
+    return { jarCookies(firstParty, sameSiteInfo, url, false), false };
 }
 
 std::optional<Vector<Cookie>> NetworkStorageSession::cookiesForDOMAsVector(const URL&, const SameSiteInfo&, const URL&, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, IncludeSecureCookies, ApplyTrackingPrevention, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker, CookieStoreGetOptions&&) const
@@ -149,9 +170,9 @@ std::optional<Vector<Cookie>> NetworkStorageSession::cookiesForDOMAsVector(const
     return Vector<Cookie> { };
 }
 
-std::pair<String, bool> NetworkStorageSession::cookieRequestHeaderFieldValue(const URL&, const SameSiteInfo&, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, IncludeSecureCookies, ApplyTrackingPrevention, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
+std::pair<String, bool> NetworkStorageSession::cookieRequestHeaderFieldValue(const URL& firstParty, const SameSiteInfo& sameSiteInfo, const URL& url, std::optional<FrameIdentifier>, std::optional<PageIdentifier>, IncludeSecureCookies, ApplyTrackingPrevention, ShouldRelaxThirdPartyCookieBlocking, IsKnownCrossSiteTracker) const
 {
-    return { jarCookies(url, true), false };
+    return { jarCookies(firstParty, sameSiteInfo, url, true), false };
 }
 
 std::pair<String, bool> NetworkStorageSession::cookieRequestHeaderFieldValue(const CookieRequestHeaderFieldProxy&) const
